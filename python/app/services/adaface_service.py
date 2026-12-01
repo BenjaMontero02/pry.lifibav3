@@ -29,6 +29,22 @@ def is_available():
     return os.path.isfile(_resolve_model_path())
 
 
+def _requested_providers(available):
+    """Proveedores ONNX para AdaFace, en orden de preferencia.
+
+    En macOS se usa CoreML (Neural Engine/GPU de Apple Silicon): medido en un
+    M5, ~177 ms -> ~5 ms por cara con coseno 0.9999 contra CPU, asi que los
+    embeddings siguen siendo comparables con un indice armado en CPU. CPU queda
+    siempre detras: onnxruntime le asigna los nodos que CoreML no soporte.
+    El detector SCRFD sigue en CPU: con su entrada dinamica CoreML no lo acelera.
+    ``LIFIBA_ADAFACE_PROVIDER=cpu`` fuerza CPU (diagnostico).
+    """
+    forced = os.environ.get("LIFIBA_ADAFACE_PROVIDER", "").strip().lower()
+    if forced != "cpu" and sys.platform == "darwin" and "CoreMLExecutionProvider" in available:
+        return [("CoreMLExecutionProvider", {"MLComputeUnits": "ALL"}), "CPUExecutionProvider"]
+    return ["CPUExecutionProvider"]
+
+
 def _get_session():
     global _session, _session_failed, _session_error
     if _session is not None or _session_failed:
@@ -40,10 +56,18 @@ def _get_session():
     try:
         import onnxruntime
 
+        providers = _requested_providers(onnxruntime.get_available_providers())
         with redirect_stdout_to_stderr():
-            _session = onnxruntime.InferenceSession(
-                model_path, providers=["CPUExecutionProvider"]
-            )
+            try:
+                _session = onnxruntime.InferenceSession(model_path, providers=providers)
+            except Exception as accel_error:
+                if providers == ["CPUExecutionProvider"]:
+                    raise
+                # CoreML no compilo el modelo: se sigue en CPU en vez de perder AdaFace.
+                sys.stderr.write(f"AdaFace: CoreML no disponible ({accel_error}); se usa CPU.\n")
+                _session = onnxruntime.InferenceSession(
+                    model_path, providers=["CPUExecutionProvider"]
+                )
     except Exception as error:
         _session_failed = True
         _session_error = f"{type(error).__name__}: {error}"
@@ -118,6 +142,12 @@ def session_ok():
     que es lo que hay que verificar sobre un binario ya empaquetado.
     """
     return _get_session() is not None
+
+
+def session_providers():
+    """Proveedores ONNX activos en la sesion de AdaFace ([] si no cargo)."""
+    session = _get_session()
+    return list(session.get_providers()) if session is not None else []
 
 
 def session_error():

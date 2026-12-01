@@ -55,4 +55,5 @@ def self_check(_data=None, _request_id=None):
         "faceModelName": get_face_model_name(),
         "adafaceModelPresent": adaface_service.is_available(),
         "adafaceSessionOk": adaface_service.session_ok(),
+        "adafaceProviders": adaface_service.session_providers(),
     }

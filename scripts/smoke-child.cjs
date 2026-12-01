@@ -148,6 +148,16 @@ ${stderrBuffer.trim() || "(empty)"}`
       );
     }
 
+    // En macOS AdaFace corre en CoreML (~35x mas rapido). Si cae a CPU en
+    // silencio la app sigue andando pero lenta: tiene que romper el build.
+    const adafaceProviders = Array.isArray(result.adafaceProviders) ? result.adafaceProviders : [];
+    if (process.platform === "darwin" && adafaceProviders[0] !== "CoreMLExecutionProvider") {
+      problems.push(
+        `AdaFace is running on ${JSON.stringify(adafaceProviders)} instead of CoreML ` +
+          "(the bundle's onnxruntime lacks CoreMLExecutionProvider or the model failed to compile)"
+      );
+    }
+
     const loadedModules = Array.isArray(result.loadedModels) ? [...result.loadedModels].sort() : [];
     if (loadedModules.join(",") !== [...EXPECTED_LOADED_MODULES].sort().join(",")) {
       problems.push(
