@@ -13,6 +13,7 @@ asarUnpack:
 files:
   - "dist/**/*"
   - "electron/**/*"
+  - "!electron/**/*.test.*"
   - "package.json"
 extraMetadata:
   author: Lifiba
@@ -45,6 +46,10 @@ mac:
   # Ad-hoc signing explicito: en Apple Silicon un binario sin firma alguna no
   # arranca (killed: 9). No pasa Gatekeeper, pero para build local alcanza.
   identity: "-"
+  # Celular como camara: el video llega por la red local. Sin este texto macOS
+  # no muestra el pedido de permiso de "red local" y bloquea la conexion.
+  extendInfo:
+    NSLocalNetworkUsageDescription: LifibaV3 usa la red local para recibir el video del celular que se usa como camara.
   target:
     - target: dmg
       arch:

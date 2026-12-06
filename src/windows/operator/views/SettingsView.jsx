@@ -1,3 +1,5 @@
+import PrinterSettings from "../components/PrinterSettings";
+
 export default function SettingsView({
   sourcePath,
   loading,
@@ -22,7 +24,8 @@ export default function SettingsView({
   onFaceDetScoreChange,
   onMinFaceQualityChange,
   onDetectionModeChange,
-  onIndexSettingsSave
+  onIndexSettingsSave,
+  printerSettings
 }) {
   return (
     <article className="operator-card">
@@ -190,6 +193,10 @@ export default function SettingsView({
           ) : null}
         </>
       )}
+
+      <hr style={{ margin: "1.5rem 0", border: "none", borderTop: "1px solid var(--border)" }} />
+
+      <PrinterSettings printerSettings={printerSettings} />
     </article>
   );
 }

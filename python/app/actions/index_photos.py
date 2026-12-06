@@ -8,6 +8,7 @@ import numpy as np
 from app.errors import describe_error_with_origin
 from app.progress import write_progress_event
 from app.services.face_index_service import (
+    CLOSE_UP_DETECTION_SIZE,
     DETECTION_MODE_PRECISE,
     DETECTION_MODE_STANDARD,
     DETECTION_SIZE,
@@ -48,6 +49,12 @@ SAVE_CHECKPOINT_INTERVAL_SECONDS = 30
 STDERR_TRACEBACK_LIMIT = 3
 PROGRESS_EVENT_EVERY = 25
 PROGRESS_VERBOSE_LIMIT = 50
+# El aviso por cantidad solo no alcanza: con fotos de 24 MP o deteccion precisa
+# cada foto tarda varios segundos, y avisar cada 25 dejaba la barra clavada en
+# "1 de N" mas de dos minutos (parecia colgado). Nunca pasa mas que este lapso
+# sin un aviso; en corridas rapidas sigue mandando el conteo de siempre.
+PROGRESS_MAX_SILENCE_SECONDS = 1.0
+_last_progress_emit_at = None
 ALWAYS_EMIT_PROGRESS_STATUSES = {"error", "unreadable"}
 
 # Version de la logica de indexado. Subirla cuando un cambio de codigo altere
@@ -109,7 +116,11 @@ def _should_emit_progress(processed, total, status):
         return True
     if processed == 1 or processed == total:
         return True
-    return processed % PROGRESS_EVENT_EVERY == 0
+    if processed % PROGRESS_EVENT_EVERY == 0:
+        return True
+    if _last_progress_emit_at is None:
+        return True
+    return time.monotonic() - _last_progress_emit_at >= PROGRESS_MAX_SILENCE_SECONDS
 
 
 def _write_photo_progress(
@@ -131,6 +142,8 @@ def _write_photo_progress(
     )
     if error is not None:
         payload["error"] = str(error)
+    global _last_progress_emit_at
+    _last_progress_emit_at = time.monotonic()
     write_progress_event(request_id, payload)
 
 
@@ -164,13 +177,16 @@ def _build_pipeline_fingerprint(min_face_size, min_det_score, detection_mode=DET
         "version": PIPELINE_VERSION,
         "embeddingModel": get_face_model_name(),
         "detectionSize": list(DETECTION_SIZE),
+        # Pasada para caras que llenan el cuadro. Un indice armado sin ella no
+        # tiene los retratos cerrados: al no coincidir esta clave se reconstruye.
+        "closeUpDetectionSize": list(CLOSE_UP_DETECTION_SIZE),
         "largeImageDetectionSize": list(LARGE_IMAGE_DETECTION_SIZE),
         "largeImageMinSide": LARGE_IMAGE_MIN_SIDE,
         "minFaceSizePx": int(min_face_size),
         "minFaceDetScore": round(float(min_det_score), 4),
     }
-    # Solo el modo preciso agrega claves: el fingerprint estandar queda igual
-    # al de versiones anteriores y actualizar la app no fuerza un reindexado.
+    # Solo el modo preciso agrega estas claves: pasar de estandar a preciso (o
+    # al reves) es lo unico que cambia el fingerprint entre los dos modos.
     if detection_mode == DETECTION_MODE_PRECISE:
         fingerprint["detectionMode"] = DETECTION_MODE_PRECISE
         fingerprint["preciseImageDetectionSize"] = list(PRECISE_IMAGE_DETECTION_SIZE)

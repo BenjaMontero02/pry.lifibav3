@@ -1,10 +1,19 @@
 import { useEffect } from "react";
 import FallbackImage from "../../../shared/FallbackImage";
 import isEditableTarget from "../../../shared/isEditableTarget";
+import PhoneCameraPanel from "../components/PhoneCameraPanel";
+import { PHONE_CAMERA_ID } from "../phoneCameraLink";
+import { PrintQueueSummary } from "./PrintQueueView";
+
+const MAX_PRINT_COPIES = 20;
 
 export default function ScanPlayerView({
   availableCameras,
   selectedCameraId,
+  phoneCamera,
+  phoneCommandHandlerRef,
+  onSendToPhone,
+  onOpenNetworkSettings,
   scanThreshold,
   scanQueryExpansion,
   scanMultiAngle,
@@ -20,6 +29,8 @@ export default function ScanPlayerView({
   selectedMatches,
   sendingPreview,
   printingPhotos,
+  printCopies,
+  printQueue,
   clearingPlayer,
   scanStatus,
   jumpToMatchValue,
@@ -38,7 +49,15 @@ export default function ScanPlayerView({
   onJumpToMatchValueChange,
   onJumpToMatch,
   onSendPreview,
+  playerScreen,
+  onPlayerNext,
+  onPlayerPrevious,
+  screensaverEnabled,
+  onScreensaverChange,
+  onClearPlayerScreen,
   onPrintSelected,
+  onPrintCopiesChange,
+  onOpenPrintQueue,
   onNewPlayer,
   onSelectAllMatches,
   onClearMatchSelection,
@@ -49,6 +68,11 @@ export default function ScanPlayerView({
   const canCapture = scanCameraActive && scanVideoReady && !scanInProgress && !indexingPhotos;
   const canPrint = selectedCount > 0 && !printingPhotos && !sendingPreview;
   const canNewPlayer = !clearingPlayer && !printingPhotos;
+  // Pantalla del jugador: cuantas fotos muestra y cual esta a la vista.
+  const playerCount = playerScreen?.photoPaths?.length || 0;
+  const playerIndex = Math.min(Math.max(playerScreen?.activeIndex || 0, 0), Math.max(playerCount - 1, 0));
+  const onScreenPath = playerCount > 0 ? playerScreen.photoPaths[playerIndex] : null;
+  const onScreenMatch = onScreenPath ? scanMatches.find((match) => match.photoPath === onScreenPath) : null;
 
   // Atajos solo mientras esta vista esta montada. Se ignoran si el foco esta en
   // un campo de texto o select (ahi Ctrl+Enter/Esc tienen su propio uso).
@@ -90,6 +114,23 @@ export default function ScanPlayerView({
         }
         return;
       }
+      // Flechas: pasar la foto en la pantalla del jugador sin ir a esa pantalla.
+      if (
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        !event.shiftKey &&
+        (key === "arrowright" || key === "arrowleft") &&
+        playerCount > 1
+      ) {
+        event.preventDefault();
+        if (key === "arrowright") {
+          onPlayerNext();
+        } else {
+          onPlayerPrevious();
+        }
+        return;
+      }
       if (!ctrl && !event.shiftKey && key === "escape" && scanInProgress && scanPrompt) {
         event.preventDefault();
         onCancelScan();
@@ -114,8 +155,11 @@ export default function ScanPlayerView({
     onCaptureAndSearch,
     onClearMatchSelection,
     onNewPlayer,
+    onPlayerNext,
+    onPlayerPrevious,
     onPrintSelected,
     onSelectAllMatches,
+    playerCount,
     scanInProgress,
     scanMatches.length,
     scanPrompt,
@@ -123,6 +167,62 @@ export default function ScanPlayerView({
   ]);
 
   const feedback = jumpToMatchFeedback.message ? jumpToMatchFeedback : scanStatus;
+
+  // La foto que esta en la pantalla del jugador queda a la vista en esta grilla.
+  useEffect(() => {
+    if (!onScreenMatch) {
+      return;
+    }
+    matchCardRefs.current
+      .get(onScreenMatch.key)
+      ?.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
+  }, [matchCardRefs, onScreenMatch]);
+
+  // Celular como camara: esperando = elegido pero todavia sin video.
+  const phoneWaiting = Boolean(phoneCamera) && !phoneCamera.connected;
+  const phoneChannelOpen = Boolean(phoneCamera?.channelOpen);
+
+  // El celular puede disparar y cancelar el escaneo con las mismas reglas que
+  // los botones de esta vista.
+  useEffect(() => {
+    phoneCommandHandlerRef.current = (command) => {
+      if (command === "scan" && canCapture) {
+        onCaptureAndSearch();
+      } else if (command === "cancel" && scanInProgress && scanPrompt) {
+        onCancelScan();
+      }
+    };
+    return () => {
+      phoneCommandHandlerRef.current = null;
+    };
+  }, [canCapture, onCancelScan, onCaptureAndSearch, phoneCommandHandlerRef, scanInProgress, scanPrompt]);
+
+  // Y muestra lo mismo que el operador: indicaciones, indicador de cara y resultado.
+  const phoneFaceState = facePreview && !scanPrompt ? facePreview.state : null;
+  const phoneFaceMessage = facePreview && !scanPrompt ? facePreview.message : null;
+  useEffect(() => {
+    if (!phoneChannelOpen) {
+      return;
+    }
+    onSendToPhone({
+      type: "state",
+      canScan: canCapture,
+      scanning: scanInProgress,
+      prompt: scanPrompt || null,
+      face: phoneFaceState ? { state: phoneFaceState, message: phoneFaceMessage } : null,
+      status: scanStatus.message ? { type: scanStatus.type, message: scanStatus.message } : null
+    });
+  }, [
+    canCapture,
+    onSendToPhone,
+    phoneChannelOpen,
+    phoneFaceMessage,
+    phoneFaceState,
+    scanInProgress,
+    scanPrompt,
+    scanStatus.message,
+    scanStatus.type
+  ]);
 
   return (
     <article className="operator-card operator-card-scan">
@@ -147,9 +247,37 @@ export default function ScanPlayerView({
                 {camera.label || `Camara ${index + 1}`}
               </option>
             ))}
+            <option value={PHONE_CAMERA_ID}>Celular (QR)</option>
           </select>
+          {/* A la vista y no en el panel plegado: en el evento se prende y se apaga
+              para comparar cual de los dos escaneos encuentra mas fotos. */}
+          <label
+            className="scan-toolbar-toggle"
+            title="Captura de frente y con un giro leve a cada lado (gira el jugador o se mueve la camara). Encuentra mas fotos de costado; tarda unos 9 segundos. Esc cancela."
+          >
+            <input
+              type="checkbox"
+              checked={scanMultiAngle}
+              disabled={scanInProgress}
+              onChange={(event) => onScanMultiAngleChange(event.target.checked)}
+              name="scanMultiAngle"
+            />
+            <span>3 angulos</span>
+          </label>
+          <label
+            className="scan-toolbar-toggle"
+            title="Mientras no muestres fotos de alguien, la pantalla del jugador pasa sola todas las fotos del evento. Al tocar «Mostrar» se va; vuelve con «Quitar de pantalla» o «Nuevo jugador»."
+          >
+            <input
+              type="checkbox"
+              checked={screensaverEnabled}
+              onChange={(event) => onScreensaverChange(event.target.checked)}
+              name="screensaver"
+            />
+            <span>Protector</span>
+          </label>
           <button type="button" className="btn btn-secondary" onClick={onToggleCamera} disabled={scanCameraStarting}>
-            {scanCameraStarting ? "Encendiendo..." : scanCameraActive ? "Apagar camara" : "Prender camara"}
+            {scanCameraStarting ? "Encendiendo..." : scanCameraActive || phoneCamera ? "Apagar camara" : "Prender camara"}
           </button>
           <button
             type="button"
@@ -183,8 +311,7 @@ export default function ScanPlayerView({
       <details className="scan-tuning-panel">
         <summary>
           Ajustes de busqueda (umbral {scanThreshold.toFixed(2)}
-          {scanQueryExpansion ? " · ampliada" : ""}
-          {scanMultiAngle ? " · 3 angulos" : ""})
+          {scanQueryExpansion ? " · ampliada" : ""})
         </summary>
         <div className="scan-tuning">
           <div className="scan-tuning-threshold">
@@ -217,17 +344,6 @@ export default function ScanPlayerView({
               borrosas. Puede traer fotos de otra persona parecida.
             </span>
           </label>
-          <label className="scan-tuning-toggle">
-            <input
-              type="checkbox"
-              checked={scanMultiAngle}
-              onChange={(event) => onScanMultiAngleChange(event.target.checked)}
-            />
-            <span>
-              Escaneo en 3 angulos (experimental): guia al jugador para mirar de frente y girar un poco a cada
-              lado, y busca con cada angulo. Ayuda con fotos de perfil; tarda unos 9 segundos. Esc cancela.
-            </span>
-          </label>
         </div>
       </details>
 
@@ -238,12 +354,16 @@ export default function ScanPlayerView({
           <video
             id="scan-video"
             ref={scanVideoRef}
-            className="scan-video"
+            className={`scan-video ${phoneCamera ? "scan-video-phone" : ""}`}
             autoPlay
             muted
             playsInline
+            hidden={phoneWaiting}
             onLoadedMetadata={onVideoLoadedMetadata}
           />
+          {phoneWaiting ? (
+            <PhoneCameraPanel phoneCamera={phoneCamera} onOpenNetworkSettings={onOpenNetworkSettings} />
+          ) : null}
           {scanPrompt ? (
             <p className="scan-prompt-overlay" role="status" aria-live="assertive">
               {scanPrompt}
@@ -298,8 +418,9 @@ export default function ScanPlayerView({
               <p className="scan-empty-title">Todavia no hay fotos</p>
               <p className="meta">Captura un rostro con la camara para buscar las fotos del jugador.</p>
               <p className="scan-shortcuts">
-                Atajos: Ctrl+Enter capturar y buscar · Ctrl+P imprimir · Ctrl+Shift+A seleccionar todas · Esc
-                limpiar seleccion o cancelar el escaneo guiado · Ctrl+N nuevo jugador
+                Atajos: Ctrl+Enter capturar y buscar · ← → pasar la foto en la pantalla del jugador · Ctrl+P
+                imprimir · Ctrl+Shift+A seleccionar todas · Esc limpiar seleccion o cancelar el escaneo guiado ·
+                Ctrl+N nuevo jugador
               </p>
               {scanStatus.message ? (
                 <p
@@ -323,7 +444,9 @@ export default function ScanPlayerView({
                       matchCardRefs.current.delete(match.key);
                     }
                   }}
-                  className={`scan-match-card ${selectedMatchKeys.includes(match.key) ? "scan-match-card-selected" : ""}`}
+                  className={`scan-match-card ${selectedMatchKeys.includes(match.key) ? "scan-match-card-selected" : ""} ${
+                    onScreenMatch?.key === match.key ? "scan-match-card-onscreen" : ""
+                  }`}
                   onClick={() => onToggleMatchSelection(match.key)}
                   aria-pressed={selectedMatchKeys.includes(match.key)}
                   aria-label={`Foto ${match.displayNumber}`}
@@ -338,6 +461,9 @@ export default function ScanPlayerView({
                     height="300"
                   />
                   <span className="scan-match-number" aria-hidden="true">#{match.displayNumber}</span>
+                  {onScreenMatch?.key === match.key ? (
+                    <span className="scan-match-onscreen">En pantalla</span>
+                  ) : null}
                   {match.viaSideAngle ? (
                     <span className="scan-match-angle" title="Solo la encontro un angulo girado: revisala">
                       angulo
@@ -359,6 +485,49 @@ export default function ScanPlayerView({
                 >
                   {feedback.message}
                 </p>
+              ) : null}
+              <PrintQueueSummary queue={printQueue} onClick={onOpenPrintQueue} />
+              {playerCount > 0 ? (
+                <div className="player-remote" role="group" aria-label="Pantalla del jugador">
+                  <span className="player-remote-label">Pantalla del jugador</span>
+                  <button
+                    type="button"
+                    className="btn btn-secondary player-remote-btn"
+                    onClick={onPlayerPrevious}
+                    disabled={playerCount <= 1}
+                    aria-label="Foto anterior en la pantalla del jugador"
+                    title="Atajo: flecha izquierda"
+                  >
+                    ◀
+                  </button>
+                  <span className="player-remote-position" aria-live="polite">
+                    Foto {playerIndex + 1} de {playerCount}
+                    {onScreenMatch ? <span className="meta"> · #{onScreenMatch.displayNumber}</span> : null}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-secondary player-remote-btn"
+                    onClick={onPlayerNext}
+                    disabled={playerCount <= 1}
+                    aria-label="Foto siguiente en la pantalla del jugador"
+                    title="Atajo: flecha derecha"
+                  >
+                    ▶
+                  </button>
+                  {playerCount > 1 ? <span className="meta player-remote-hint">o ← → en el teclado</span> : null}
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-compact player-remote-clear"
+                    onClick={onClearPlayerScreen}
+                    title={
+                      screensaverEnabled
+                        ? "Saca las fotos de la pantalla del jugador y vuelve el protector. Tus resultados quedan aca."
+                        : "Saca las fotos de la pantalla del jugador. Tus resultados quedan aca."
+                    }
+                  >
+                    Quitar de pantalla
+                  </button>
+                </div>
               ) : null}
               <div className="scan-actions-row">
                 <p className="scan-selection-count" aria-live="polite">
@@ -386,19 +555,51 @@ export default function ScanPlayerView({
                   type="button"
                   className="btn btn-secondary"
                   onClick={onSendPreview}
-                  disabled={selectedCount === 0 || sendingPreview || printingPhotos}
+                  disabled={sendingPreview || printingPhotos}
+                  title={
+                    selectedCount === 0
+                      ? "Muestra todas las fotos encontradas en la pantalla del jugador"
+                      : "Muestra solo las fotos elegidas en la pantalla del jugador"
+                  }
                 >
-                  {sendingPreview ? "Enviando..." : "Mostrar en pantalla"}
+                  {sendingPreview
+                    ? "Enviando..."
+                    : selectedCount === 0
+                      ? `Mostrar todas (${scanMatches.length})`
+                      : `Mostrar ${selectedCount} ${selectedCount === 1 ? "elegida" : "elegidas"}`}
                 </button>
+                <div className="print-copies" role="group" aria-label="Copias de cada foto">
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-compact"
+                    onClick={() => onPrintCopiesChange(Math.max(1, printCopies - 1))}
+                    disabled={printCopies <= 1}
+                    aria-label="Una copia menos"
+                  >
+                    −
+                  </button>
+                  <span className="print-copies-value" aria-live="polite">
+                    {printCopies} {printCopies === 1 ? "copia" : "copias"}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-compact"
+                    onClick={() => onPrintCopiesChange(Math.min(MAX_PRINT_COPIES, printCopies + 1))}
+                    disabled={printCopies >= MAX_PRINT_COPIES}
+                    aria-label="Una copia más"
+                  >
+                    +
+                  </button>
+                </div>
                 <button
                   type="button"
                   className="btn btn-primary"
                   onClick={onPrintSelected}
                   disabled={!canPrint}
-                  title="Atajo: Ctrl+P"
+                  title="Atajo: Ctrl+P. Va a la cola y sale por la primera impresora libre."
                 >
                   {printingPhotos
-                    ? "Confirmá en el diálogo..."
+                    ? "Encolando..."
                     : selectedCount > 1
                       ? `Imprimir ${selectedCount} fotos`
                       : "Imprimir foto"}

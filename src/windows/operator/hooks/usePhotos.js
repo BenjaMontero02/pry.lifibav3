@@ -4,6 +4,7 @@ import {
   EMPTY_PHOTO_STATUS_COUNTS,
   PHOTO_STATUS_FILTER_IDS
 } from "../../../shared/photoStatus";
+import { describeIndexResult } from "../../../shared/indexResultMessage";
 
 export const PHOTOS_PAGE_SIZE = 160;
 const SOURCEPAD_RELOAD_DEBOUNCE_MS = 350;
@@ -468,19 +469,7 @@ export default function usePhotos({ desktopApi, activeView, persistedPath, onInd
           }`
         );
       }
-      const retriedText = stats.retriedPhotos > 0 ? `, ${stats.retriedPhotos} reintentadas` : "";
-      const rebuiltText = stats.indexRebuilt ? " Se reanalizo todo el catalogo." : "";
-      const modeText = response?.result?.detectionMode === "precise" ? " (deteccion precisa)" : "";
-      // Si AdaFace no cargo, Python cae a InsightFace: funciona pero con menos
-      // precision, y el operador tiene que enterarse.
-      const fallbackReason = response?.result?.embeddingBackendFallback;
-      const fallbackText = fallbackReason
-        ? ` Atencion: se uso el modelo de respaldo porque el principal no cargo (${fallbackReason}).`
-        : "";
-      setIndexingMessage(
-        `Analisis completo${modeText}: ${stats.processedPhotos} fotos revisadas${retriedText}, ` +
-          `${stats.newFacesIndexed} rostros encontrados.${rebuiltText}${fallbackText}`
-      );
+      setIndexingMessage(describeIndexResult(response.result));
       if (stats.indexRebuilt) {
         // Con el indice reconstruido, los resultados de un escaneo anterior ya
         // no corresponden al catalogo actual.

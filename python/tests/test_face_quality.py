@@ -104,6 +104,7 @@ def test_pipeline_fingerprint_does_not_include_quality():
         "version",
         "embeddingModel",
         "detectionSize",
+        "closeUpDetectionSize",
         "largeImageDetectionSize",
         "largeImageMinSide",
         "minFaceSizePx",

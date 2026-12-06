@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { buildSourcePhotoUrl, buildSourceThumbUrl } from "../../../shared/sourceUrls";
+import { createPhoneCameraLink, PHONE_CAMERA_ID } from "../phoneCameraLink";
 
 // Mismo default que python/app/actions/find_player.py. Sin calibrar con fotos
 // reales del evento: el operador lo ajusta desde la pantalla Escanear.
@@ -29,10 +30,12 @@ const SCAN_CAPTURE_FRAME_INTERVAL_MS = 200;
 // que el jugador gire. 4 frames x 3 = 12, bajo el tope de 16 de Python. Se pide
 // girar "un poco": de perfil completo los landmarks del detector fallan.
 const ANGLE_CAPTURE_FRAME_COUNT = 4;
+// Los textos no dicen quien gira: sirven igual si el jugador gira la cabeza o
+// si el operador rodea al jugador con el celular (la geometria es la misma).
 const ANGLE_CAPTURE_STEPS = [
-  { angle: "front", prompt: "Mirá a la cámara", leadMs: 900 },
-  { angle: "left", prompt: "Girá un poco la cabeza hacia tu izquierda", leadMs: 1600 },
-  { angle: "right", prompt: "Ahora girá un poco hacia tu derecha", leadMs: 1600 }
+  { angle: "front", prompt: "De frente, mirando a la cámara", leadMs: 900 },
+  { angle: "left", prompt: "Leve giro hacia la izquierda", leadMs: 1600 },
+  { angle: "right", prompt: "Ahora leve giro hacia la derecha", leadMs: 1600 }
 ];
 const ANGLE_SEARCH_PROMPT = "¡Listo! Buscando tus fotos…";
 const ANGLE_LABELS = { front: "de frente", left: "izquierda", right: "derecha" };
@@ -51,10 +54,12 @@ function loadScanSettings() {
     return {
       threshold: clampThreshold(parsed?.threshold ?? DEFAULT_SIMILARITY_THRESHOLD),
       queryExpansion: parsed?.queryExpansion === true,
-      multiAngle: parsed?.multiAngle === true
+      // Prendido salvo que el operador lo apague: las fotos del evento son de
+      // juego, con muchos chicos de costado, y la plantilla frontal sola las pierde.
+      multiAngle: parsed?.multiAngle !== false
     };
   } catch {
-    return { threshold: DEFAULT_SIMILARITY_THRESHOLD, queryExpansion: false, multiAngle: false };
+    return { threshold: DEFAULT_SIMILARITY_THRESHOLD, queryExpansion: false, multiAngle: true };
   }
 }
 
@@ -213,6 +218,8 @@ export default function useScanPlayer({ desktopApi, activeView }) {
   const [selectedMatchKeys, setSelectedMatchKeys] = useState([]);
   const [sendingPreview, setSendingPreview] = useState(false);
   const [printingPhotos, setPrintingPhotos] = useState(false);
+  // Copias de cada foto elegida para el proximo envio a la cola. Vuelve a 1 con cada jugador nuevo.
+  const [printCopies, setPrintCopies] = useState(1);
   const [scanSettings, setScanSettings] = useState(loadScanSettings);
   const scanThreshold = scanSettings.threshold;
   const scanQueryExpansion = scanSettings.queryExpansion;
@@ -229,8 +236,18 @@ export default function useScanPlayer({ desktopApi, activeView }) {
   const [clearingPlayer, setClearingPlayer] = useState(false);
   const [selectedCameraId, setSelectedCameraId] = useState("");
   const [availableCameras, setAvailableCameras] = useState([]);
+  // Celular como camara: null si no esta elegido. Si no, {urls, connected,
+  // channelOpen, error, problem}: urls arma el QR, connected dice si ya llega
+  // el video y problem avisa si el sistema bloquea la red local.
+  const [phoneCamera, setPhoneCamera] = useState(null);
   const [jumpToMatchValue, setJumpToMatchValue] = useState("");
   const [jumpToMatchFeedback, setJumpToMatchFeedback] = useState({ type: "idle", message: "" });
+  // Lo que muestra la pantalla del jugador: las fotos (por ruta), cual esta a la
+  // vista y la tanda (updatedAt). Lo decide main; aca solo se refleja.
+  const [playerScreen, setPlayerScreen] = useState({ photoPaths: [], activeIndex: 0, updatedAt: null });
+  const playerScreenRef = useRef(playerScreen);
+  // Protector de pantalla del jugador (se guarda en main y lo comparten las dos ventanas).
+  const [screensaverEnabled, setScreensaverEnabled] = useState(false);
 
   const scanVideoRef = useRef(null);
   const scanCanvasRef = useRef(null);
@@ -240,6 +257,9 @@ export default function useScanPlayer({ desktopApi, activeView }) {
   // resuelve con un id viejo (cambio de camara o de vista mientras arrancaba)
   // detiene sus tracks y no toca el video.
   const scanCameraAttemptRef = useRef(0);
+  const phoneLinkRef = useRef(null);
+  // La vista registra aca que hacer cuando el celular pide escanear o cancelar.
+  const phoneCommandHandlerRef = useRef(null);
   const matchCardRefs = useRef(new Map());
 
   const updateScanSettings = useCallback((patch) => {
@@ -283,10 +303,12 @@ export default function useScanPlayer({ desktopApi, activeView }) {
     const devices = await navigator.mediaDevices.enumerateDevices();
     const cameras = devices.filter((device) => device.kind === "videoinput");
     setAvailableCameras(cameras);
-    if (!selectedCameraId && cameras.length > 0) {
-      setSelectedCameraId(cameras[0].deviceId || "");
+    // Solo si todavia no hay ninguna elegida: un listado que llega tarde no debe
+    // pisar lo que el operador eligio mientras tanto (por ejemplo, el celular).
+    if (cameras.length > 0) {
+      setSelectedCameraId((current) => current || cameras[0].deviceId || "");
     }
-  }, [selectedCameraId]);
+  }, []);
 
   const stopScanCamera = useCallback(() => {
     scanCameraAttemptRef.current += 1;
@@ -303,9 +325,105 @@ export default function useScanPlayer({ desktopApi, activeView }) {
       scanStreamRef.current.getTracks().forEach((track) => track.stop());
       scanStreamRef.current = null;
     }
+    if (phoneLinkRef.current) {
+      phoneLinkRef.current.close();
+      phoneLinkRef.current = null;
+    }
+    setPhoneCamera(null);
     setScanCameraStarting(false);
     setScanVideoReady(false);
     setScanCameraActive(false);
+  }, []);
+
+  // Espera a que un celular escanee el QR y pone su video en el mismo <video>
+  // que usa la webcam: la captura y el indicador de cara no notan la diferencia.
+  const startPhoneCamera = useCallback(
+    (videoElement, isStaleAttempt) => {
+      const patchPhoneCamera = (changes) => {
+        setPhoneCamera((current) => (current ? { ...current, ...changes } : current));
+      };
+      const releaseVideo = () => {
+        // Un escaneo en curso se quedo sin imagen: se descarta.
+        if (scanCaptureAbortRef.current) {
+          scanCaptureAbortRef.current.abort();
+          scanCaptureAbortRef.current = null;
+          setScanInProgress(false);
+          showScanPrompt(null);
+        }
+        if (videoElement.srcObject) {
+          videoElement.srcObject.getTracks().forEach((track) => track.stop());
+          videoElement.srcObject = null;
+        }
+        scanStreamRef.current = null;
+        setScanVideoReady(false);
+        setScanCameraActive(false);
+      };
+
+      setPhoneCamera({ urls: [], connected: false, channelOpen: false, error: "", problem: null });
+      setScanStatus({ type: "idle", message: "" });
+      const handlers = {
+        desktopApi,
+        onInfo: (info) => {
+          if (isStaleAttempt()) {
+            return;
+          }
+          setScanCameraStarting(false);
+          patchPhoneCamera({
+            urls: Array.isArray(info?.urls) ? info.urls : [],
+            problem: info?.problem || null,
+            error: ""
+          });
+        },
+        onStream: (stream) => {
+          if (isStaleAttempt()) {
+            return;
+          }
+          setScanVideoReady(false);
+          videoElement.srcObject = stream;
+          scanStreamRef.current = stream;
+          setScanCameraActive(true);
+          patchPhoneCamera({ connected: true });
+        },
+        onDisconnect: () => {
+          if (isStaleAttempt()) {
+            return;
+          }
+          releaseVideo();
+          patchPhoneCamera({ connected: false, channelOpen: false });
+        },
+        onChannelChange: (open) => {
+          if (!isStaleAttempt()) {
+            patchPhoneCamera({ channelOpen: open });
+          }
+        },
+        onCommand: (type) => {
+          if (!isStaleAttempt()) {
+            phoneCommandHandlerRef.current?.(type);
+          }
+        },
+        onError: (error) => {
+          if (isStaleAttempt()) {
+            return;
+          }
+          setScanCameraStarting(false);
+          patchPhoneCamera({
+            error: `No se pudo preparar la conexion con el celular: ${String(error?.message || error)}`
+          });
+        }
+      };
+      try {
+        phoneLinkRef.current = createPhoneCameraLink(handlers);
+      } catch (error) {
+        // El proceso principal no conoce la camara del celular (quedo abierta una
+        // version anterior de la app): sin esto el boton queda en "Encendiendo...".
+        handlers.onError(error);
+      }
+    },
+    [desktopApi, showScanPrompt]
+  );
+
+  const sendToPhone = useCallback((message) => {
+    phoneLinkRef.current?.send(message);
   }, []);
 
   const startScanCamera = useCallback(async () => {
@@ -318,6 +436,13 @@ export default function useScanPlayer({ desktopApi, activeView }) {
     const attemptId = scanCameraAttemptRef.current;
     const isStaleAttempt = () => attemptId !== scanCameraAttemptRef.current;
     setScanCameraStarting(true);
+
+    if (selectedCameraId === PHONE_CAMERA_ID) {
+      // Las webcams se listan igual para poder volver a una desde el selector.
+      refreshWebcams().catch(() => {});
+      startPhoneCamera(videoElement, isStaleAttempt);
+      return;
+    }
 
     try {
       if (!navigator.mediaDevices?.getUserMedia) {
@@ -352,7 +477,7 @@ export default function useScanPlayer({ desktopApi, activeView }) {
       setScanCameraActive(false);
       setScanStatus({ type: "error", message: getCameraErrorMessage(error) });
     }
-  }, [refreshWebcams, selectedCameraId, stopScanCamera]);
+  }, [refreshWebcams, selectedCameraId, startPhoneCamera, stopScanCamera]);
 
   useEffect(() => {
     if (activeView !== "scan-player") {
@@ -599,24 +724,30 @@ export default function useScanPlayer({ desktopApi, activeView }) {
     return scanMatches.filter((match) => selected.has(match.key));
   }, [scanMatches, selectedMatchKeys]);
 
+  // Sin fotos elegidas se muestran todas las encontradas; si hay elegidas, solo esas.
   const handleSendPreview = useCallback(async () => {
-    if (selectedMatches.length === 0) {
+    const photosToShow = selectedMatches.length > 0 ? selectedMatches : scanMatches;
+    if (photosToShow.length === 0) {
       return;
     }
 
     setSendingPreview(true);
     try {
       const result = await desktopApi.invoke("player:set-preview-photos", {
-        photos: selectedMatches.map((match) => ({
+        photos: photosToShow.map((match) => ({
           photoPath: match.photoPath,
           url: match.url,
           similarity: match.similarity,
           displayNumber: match.displayNumber
         }))
       });
+      const count = Number(result?.count || photosToShow.length);
       setScanStatus({
         type: "success",
-        message: `${result?.count || selectedMatches.length} fotos enviadas a la pantalla del jugador.`
+        message:
+          count > 1
+            ? `${count} fotos en la pantalla del jugador. Pasalas con las flechas ← → del teclado.`
+            : "1 foto en la pantalla del jugador."
       });
     } catch (error) {
       setScanStatus({
@@ -626,31 +757,137 @@ export default function useScanPlayer({ desktopApi, activeView }) {
     } finally {
       setSendingPreview(false);
     }
-  }, [desktopApi, selectedMatches]);
+  }, [desktopApi, scanMatches, selectedMatches]);
+
+  useEffect(() => {
+    let active = true;
+    const applyPayload = (payload) => {
+      const next = {
+        photoPaths: (Array.isArray(payload?.photos) ? payload.photos : []).map((photo) => photo.photoPath),
+        activeIndex: Number(payload?.activeIndex) || 0,
+        updatedAt: payload?.updatedAt ?? null
+      };
+      playerScreenRef.current = next;
+      setPlayerScreen(next);
+    };
+    const applyIndex = (state) => {
+      if (!active || Number(state?.updatedAt) !== Number(playerScreenRef.current.updatedAt)) {
+        return;
+      }
+      const next = { ...playerScreenRef.current, activeIndex: Number(state.index) || 0 };
+      playerScreenRef.current = next;
+      setPlayerScreen(next);
+    };
+    desktopApi
+      .invoke("player:get-preview-photos")
+      .then((payload) => {
+        if (active && playerScreenRef.current.updatedAt === null) {
+          applyPayload(payload);
+        }
+      })
+      .catch(() => {});
+    const unsubscribe = [
+      desktopApi.on("player:preview-photos", (payload) => {
+        if (active) {
+          applyPayload(payload);
+        }
+      }),
+      desktopApi.on("player:active-index", applyIndex)
+    ];
+    return () => {
+      active = false;
+      unsubscribe.forEach((off) => off?.());
+    };
+  }, [desktopApi]);
+
+  useEffect(() => {
+    let active = true;
+    desktopApi
+      .invoke("player:get-screensaver")
+      .then((state) => {
+        if (active) {
+          setScreensaverEnabled(state?.enabled === true);
+        }
+      })
+      .catch(() => {});
+    const unsubscribe = desktopApi.on("player:screensaver", (state) => {
+      setScreensaverEnabled(state?.enabled === true);
+    });
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
+  }, [desktopApi]);
+
+  const handleScreensaverChange = useCallback(
+    async (enabled) => {
+      setScreensaverEnabled(enabled);
+      try {
+        await desktopApi.invoke("player:set-screensaver", { enabled });
+      } catch (error) {
+        setScreensaverEnabled(!enabled);
+        setScanStatus({
+          type: "error",
+          message: `No se pudo cambiar el protector de pantalla: ${String(error.message || error)}`
+        });
+      }
+    },
+    [desktopApi]
+  );
+
+  // Saca las fotos de la pantalla del jugador sin perder los resultados de aca:
+  // si el protector esta prendido, vuelve a pasar las fotos del evento.
+  const handleClearPlayerScreen = useCallback(async () => {
+    try {
+      await desktopApi.invoke("player:set-preview-photos", { photos: [] });
+    } catch (error) {
+      setScanStatus({
+        type: "error",
+        message: `No se pudo limpiar la pantalla del jugador: ${String(error.message || error)}`
+      });
+    }
+  }, [desktopApi]);
+
+  // Cambiar la foto de la pantalla del jugador sin moverse de esta pantalla.
+  const navigatePlayer = useCallback(
+    (action) => {
+      if (playerScreenRef.current.photoPaths.length <= 1) {
+        return;
+      }
+      desktopApi
+        .invoke("player:navigate", { action, updatedAt: playerScreenRef.current.updatedAt })
+        .catch(() => {});
+    },
+    [desktopApi]
+  );
+  const handlePlayerNext = useCallback(() => navigatePlayer("next"), [navigatePlayer]);
+  const handlePlayerPrevious = useCallback(() => navigatePlayer("prev"), [navigatePlayer]);
 
   const handlePrintSelected = useCallback(async () => {
     if (selectedMatches.length === 0) {
       return;
     }
 
+    // Encolar es inmediato: la cola reparte las hojas entre las impresoras
+    // libres y el avance se ve en la vista Impresion.
     setPrintingPhotos(true);
-    setScanStatus({ type: "idle", message: "Confirmá la impresión en el diálogo de Windows." });
     try {
-      const result = await desktopApi.invoke("print:send", {
-        photos: selectedMatches.map((match) => ({ photoPath: match.photoPath }))
+      const result = await desktopApi.invoke("print:enqueue", {
+        copies: printCopies,
+        photos: selectedMatches.map((match) => ({
+          photoPath: match.photoPath,
+          displayNumber: match.displayNumber
+        }))
       });
 
-      if (result?.cancelled) {
-        setScanStatus({ type: "idle", message: "Impresion cancelada." });
-        return;
-      }
-
-      const count = Number(result?.count || selectedMatches.length);
+      const photos = Number(result?.photos || selectedMatches.length);
+      const sheets = Number(result?.jobs || photos);
       const skipped = Number(result?.skipped || 0);
-      const skippedText = skipped > 0 ? ` (${skipped} se omitieron porque no se encontraron)` : "";
+      const copiesText = sheets > photos ? ` (${sheets} hojas en total)` : "";
+      const skippedText = skipped > 0 ? `. ${skipped} se omitieron porque no se encontraron` : "";
       setScanStatus({
         type: "success",
-        message: `${count} ${count === 1 ? "foto enviada" : "fotos enviadas"} a la impresora${skippedText}.`
+        message: `${photos} ${photos === 1 ? "foto agregada" : "fotos agregadas"} a la cola de impresión${copiesText}${skippedText}.`
       });
     } catch (error) {
       setScanStatus({
@@ -660,7 +897,7 @@ export default function useScanPlayer({ desktopApi, activeView }) {
     } finally {
       setPrintingPhotos(false);
     }
-  }, [desktopApi, selectedMatches]);
+  }, [desktopApi, printCopies, selectedMatches]);
 
   const handleSelectAllMatches = useCallback(() => {
     setSelectedMatchKeys(scanMatches.map((match) => match.key));
@@ -739,6 +976,7 @@ export default function useScanPlayer({ desktopApi, activeView }) {
     }
     showScanPrompt(null);
     clearMatches();
+    setPrintCopies(1);
     setJumpToMatchValue("");
     setJumpToMatchFeedback({ type: "idle", message: "" });
 
@@ -759,6 +997,9 @@ export default function useScanPlayer({ desktopApi, activeView }) {
   return {
     availableCameras,
     selectedCameraId,
+    phoneCamera,
+    phoneCommandHandlerRef,
+    sendToPhone,
     scanThreshold,
     scanQueryExpansion,
     scanMultiAngle,
@@ -773,6 +1014,7 @@ export default function useScanPlayer({ desktopApi, activeView }) {
     selectedMatches,
     sendingPreview,
     printingPhotos,
+    printCopies,
     clearingPlayer,
     scanStatus,
     jumpToMatchValue,
@@ -785,12 +1027,19 @@ export default function useScanPlayer({ desktopApi, activeView }) {
     setScanQueryExpansion,
     setScanMultiAngle,
     setJumpToMatchValue,
+    setPrintCopies,
     handleToggleScanCamera,
     handleCaptureAndSearch,
     handleCancelScan,
     handleScanVideoLoadedMetadata,
     handleJumpToMatch,
     handleSendPreview,
+    playerScreen,
+    handlePlayerNext,
+    handlePlayerPrevious,
+    screensaverEnabled,
+    handleScreensaverChange,
+    handleClearPlayerScreen,
     handlePrintSelected,
     handleNewPlayer,
     handleSelectAllMatches,

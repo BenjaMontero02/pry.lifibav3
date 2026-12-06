@@ -2,12 +2,16 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import Sidebar from "./components/Sidebar";
 import useDiagnostics from "./hooks/useDiagnostics";
 import usePhotos from "./hooks/usePhotos";
+import usePhotoImport from "./hooks/usePhotoImport";
 import useScanPlayer from "./hooks/useScanPlayer";
 import useSourcePathConfig from "./hooks/useSourcePathConfig";
 import useIndexSettings from "./hooks/useIndexSettings";
+import usePrintQueue from "./hooks/usePrintQueue";
+import usePrinterSettings from "./hooks/usePrinterSettings";
 import DiagnosticsView from "./views/DiagnosticsView";
 import OverviewView from "./views/OverviewView";
 import PhotosView from "./views/PhotosView";
+import PrintQueueView from "./views/PrintQueueView";
 import ScanPlayerView from "./views/ScanPlayerView";
 import SettingsView from "./views/SettingsView";
 import { getDesktopApi } from "../../shared/desktopApi";
@@ -16,6 +20,7 @@ const NAV_ITEMS = [
   { id: "overview", label: "Resumen" },
   { id: "photos", label: "Fotos" },
   { id: "scan-player", label: "Escanear" },
+  { id: "print-queue", label: "Impresión" },
   { id: "diagnostics", label: "Diagnostico" },
   { id: "settings", label: "Ajustes" }
 ];
@@ -28,6 +33,8 @@ export default function App() {
   const sourceConfig = useSourcePathConfig(desktopApi);
   const indexSettings = useIndexSettings(desktopApi, activeView);
   const scan = useScanPlayer({ desktopApi, activeView });
+  const printQueue = usePrintQueue(desktopApi);
+  const printerSettings = usePrinterSettings(desktopApi, activeView);
   const diagnostics = useDiagnostics({ desktopApi, activeView });
   const photos = usePhotos({
     desktopApi,
@@ -36,6 +43,7 @@ export default function App() {
     onIndexCleared: scan.clearMatches,
     onIndexRebuilt: scan.clearMatches
   });
+  const photoImport = usePhotoImport({ desktopApi, onImported: photos.handleReloadPhotos });
 
   const { clearMatches } = scan;
   useEffect(() => {
@@ -94,6 +102,7 @@ export default function App() {
               onMinFaceQualityChange={indexSettings.setMinFaceQuality}
               onDetectionModeChange={indexSettings.setDetectionMode}
               onIndexSettingsSave={indexSettings.handleSave}
+              printerSettings={printerSettings}
             />
           ) : activeView === "photos" ? (
             <PhotosView
@@ -122,11 +131,18 @@ export default function App() {
               onPhotosScroll={photos.handlePhotosScroll}
               onShowMorePhotos={photos.handleShowMorePhotos}
               onOpenPhoto={photos.handleOpenPhoto}
+              photoImport={photoImport}
             />
           ) : activeView === "scan-player" ? (
             <ScanPlayerView
               availableCameras={scan.availableCameras}
               selectedCameraId={scan.selectedCameraId}
+              phoneCamera={scan.phoneCamera}
+              phoneCommandHandlerRef={scan.phoneCommandHandlerRef}
+              onSendToPhone={scan.sendToPhone}
+              onOpenNetworkSettings={() => {
+                desktopApi.invoke("phone-camera:open-network-settings").catch(() => {});
+              }}
               scanThreshold={scan.scanThreshold}
               scanQueryExpansion={scan.scanQueryExpansion}
               scanMultiAngle={scan.scanMultiAngle}
@@ -142,6 +158,8 @@ export default function App() {
               selectedMatches={scan.selectedMatches}
               sendingPreview={scan.sendingPreview}
               printingPhotos={scan.printingPhotos}
+              printCopies={scan.printCopies}
+              printQueue={printQueue.queue}
               clearingPlayer={scan.clearingPlayer}
               scanStatus={scan.scanStatus}
               jumpToMatchValue={scan.jumpToMatchValue}
@@ -160,12 +178,22 @@ export default function App() {
               onJumpToMatchValueChange={scan.setJumpToMatchValue}
               onJumpToMatch={scan.handleJumpToMatch}
               onSendPreview={scan.handleSendPreview}
+              playerScreen={scan.playerScreen}
+              onPlayerNext={scan.handlePlayerNext}
+              onPlayerPrevious={scan.handlePlayerPrevious}
+              screensaverEnabled={scan.screensaverEnabled}
+              onScreensaverChange={scan.handleScreensaverChange}
+              onClearPlayerScreen={scan.handleClearPlayerScreen}
               onPrintSelected={scan.handlePrintSelected}
+              onPrintCopiesChange={scan.setPrintCopies}
+              onOpenPrintQueue={() => setActiveView("print-queue")}
               onNewPlayer={scan.handleNewPlayer}
               onSelectAllMatches={scan.handleSelectAllMatches}
               onClearMatchSelection={scan.handleClearMatchSelection}
               onToggleMatchSelection={scan.toggleMatchSelection}
             />
+          ) : activeView === "print-queue" ? (
+            <PrintQueueView printQueue={printQueue} onOpenSettings={() => setActiveView("settings")} />
           ) : activeView === "diagnostics" ? (
             <DiagnosticsView diagnostics={diagnostics} />
           ) : (

@@ -1,0 +1,571 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#0b1220">
+<title>Cámara de escaneo</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; background: #0b1220; color: #fff; overflow: hidden;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  #preview { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
+  .top { position: fixed; left: 0; right: 0; top: 0; z-index: 2; display: flex; flex-direction: column;
+    align-items: center; gap: 0.6rem;
+    padding: calc(env(safe-area-inset-top) + 0.75rem) 1rem 0; pointer-events: none; }
+  .pill { padding: 0.35rem 0.8rem; border-radius: 999px; font-size: 0.85rem; font-weight: 600;
+    background: rgba(17, 24, 39, 0.78); }
+  .pill[data-state="ok"] { background: rgba(22, 101, 52, 0.88); }
+  .pill[data-state="small"], .pill[data-state="wait"] { background: rgba(146, 64, 14, 0.9); }
+  .pill[data-state="none"], .pill[data-state="error"] { background: rgba(153, 27, 27, 0.9); }
+  #prompt { max-width: 100%; padding: 0.8rem 1.1rem; border-radius: 14px; background: rgba(17, 24, 39, 0.85);
+    font-size: 1.5rem; font-weight: 700; text-align: center; }
+  .bottom { position: fixed; left: 0; right: 0; bottom: 0; z-index: 2; display: flex; flex-direction: column;
+    align-items: center; gap: 0.75rem;
+    padding: 1rem 1rem calc(env(safe-area-inset-bottom) + 1.25rem);
+    background: linear-gradient(to top, rgba(0, 0, 0, 0.72), rgba(0, 0, 0, 0)); }
+  #status { margin: 0; max-width: 34rem; font-size: 0.9rem; line-height: 1.3; text-align: center;
+    text-shadow: 0 1px 2px #000; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical;
+    overflow: hidden; }
+  #status[data-type="error"] { color: #fecaca; }
+  .actions { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; width: 100%; max-width: 26rem; }
+  button { font: inherit; color: inherit; border: 0; cursor: pointer; touch-action: manipulation; }
+  #scan { grid-column: 2; min-width: 11rem; min-height: 4rem; padding: 0 1.75rem; border-radius: 999px;
+    background: #2563eb; font-size: 1.2rem; font-weight: 700; }
+  #scan:disabled { background: #475569; color: #cbd5e1; }
+  #scan[data-mode="cancel"] { background: #b91c1c; }
+  #flip { grid-column: 3; justify-self: end; width: 3.25rem; height: 3.25rem; border-radius: 50%;
+    background: rgba(30, 41, 59, 0.85); font-size: 1.4rem; }
+  #gate { position: fixed; inset: 0; z-index: 5; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; gap: 1.25rem; padding: 2rem; background: #0b1220; text-align: center; }
+  #gate p { margin: 0; max-width: 24rem; line-height: 1.4; color: #cbd5e1; }
+  #gate button { min-height: 3.5rem; padding: 0 1.75rem; border-radius: 999px; background: #2563eb;
+    font-size: 1.1rem; font-weight: 700; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<video id="preview" autoplay muted playsinline></video>
+
+<div class="top">
+  <span id="link" class="pill" data-state="wait" role="status">Abriendo la cámara…</span>
+  <span id="face" class="pill" hidden></span>
+  <div id="prompt" role="status" aria-live="assertive" hidden></div>
+</div>
+
+<div class="bottom">
+  <p id="status" aria-live="polite"></p>
+  <div class="actions">
+    <button id="scan" type="button" disabled>Escanear</button>
+    <button id="flip" type="button" aria-label="Cambiar entre cámara trasera y frontal">⟲</button>
+  </div>
+</div>
+
+<div id="gate" hidden>
+  <p id="gate-text"></p>
+  <button id="gate-button" type="button">Activar cámara</button>
+</div>
+
+<script>
+(() => {
+  "use strict";
+
+  const RETRY_MS = 2000;
+  const DISCONNECT_GRACE_MS = 4000;
+  const ICE_GATHER_TIMEOUT_MS = 2000;
+  const MAX_VIDEO_BITRATE = 4000000;
+  // Si el video directo no conecta en este lapso se pasa al respaldo: cuadros
+  // JPEG por la misma conexión HTTPS de la página. Pasa con el celular que da
+  // el hotspot, que solo ofrece su IP de datos móviles y la computadora no le llega.
+  const RELAY_FALLBACK_MS = 6000;
+  // Hasta ~12 cuadros por segundo; cada uno espera la respuesta del anterior,
+  // así una red lenta baja el ritmo sola en vez de acumular cuadros viejos.
+  const RELAY_MIN_INTERVAL_MS = 80;
+  // Misma resolución que el video directo (la cámara se abre a 1280x720; el
+  // tope solo evita mandar algo más grande de lo que el operador usa) y un JPEG
+  // casi sin pérdida: cada cuadro queda tan nítido como el del video directo.
+  const RELAY_MAX_SIDE = 1920;
+  const RELAY_JPEG_QUALITY = 0.92;
+
+  const token = new URLSearchParams(location.search).get("t") || "";
+  const el = (id) => document.getElementById(id);
+  const preview = el("preview");
+  const linkPill = el("link");
+  const facePill = el("face");
+  const promptBox = el("prompt");
+  const statusText = el("status");
+  const scanButton = el("scan");
+  const flipButton = el("flip");
+  const gate = el("gate");
+  const gateText = el("gate-text");
+  const gateButton = el("gate-button");
+
+  let stream = null;
+  let facing = "environment";
+  let peer = null;
+  let channel = null;
+  let connecting = false;
+  let retryTimer = 0;
+  let watchdogTimer = 0;
+  let graceTimer = 0;
+  let stopped = false;
+  let wakeLock = null;
+  let remote = { canScan: false, scanning: false, prompt: null, face: null, status: null };
+  // "webrtc" (video directo) o "relay" (respaldo por HTTPS hasta recargar la página).
+  let mode = "webrtc";
+  let relayRunning = false;
+  let relayConnected = false;
+  let relayTimer = 0;
+  const relayCanvas = document.createElement("canvas");
+
+  function isConnected() {
+    return mode === "relay" ? relayConnected : Boolean(channel && channel.readyState === "open");
+  }
+
+  function applyRemoteState(message) {
+    if (!message || message.type !== "state") {
+      return;
+    }
+    remote = {
+      canScan: Boolean(message.canScan),
+      scanning: Boolean(message.scanning),
+      prompt: message.prompt || null,
+      face: message.face || null,
+      status: message.status || null
+    };
+  }
+
+  function setLink(state, text) {
+    linkPill.dataset.state = state;
+    linkPill.textContent = text;
+  }
+
+  function showGate(text, buttonLabel) {
+    gateText.textContent = text;
+    gateButton.textContent = buttonLabel || "Reintentar";
+    gateButton.hidden = buttonLabel === null;
+    gate.hidden = false;
+  }
+
+  function render() {
+    const connected = isConnected();
+    promptBox.hidden = !connected || !remote.prompt;
+    promptBox.textContent = remote.prompt || "";
+
+    const face = connected && !remote.prompt ? remote.face : null;
+    facePill.hidden = !face;
+    if (face) {
+      facePill.dataset.state = face.state;
+      facePill.textContent = face.message;
+    }
+
+    const status = connected ? remote.status : null;
+    statusText.textContent = status ? status.message : "";
+    statusText.dataset.type = status ? status.type : "idle";
+
+    // Con indicaciones en pantalla (escaneo en 3 ángulos) el botón pasa a cancelar.
+    const cancellable = connected && remote.scanning && Boolean(remote.prompt);
+    scanButton.dataset.mode = cancellable ? "cancel" : "scan";
+    scanButton.textContent = cancellable ? "Cancelar" : remote.scanning && connected ? "Buscando…" : "Escanear";
+    scanButton.disabled = !connected || (!cancellable && !remote.canScan);
+  }
+
+  async function keepAwake() {
+    try {
+      if (navigator.wakeLock && document.visibilityState === "visible" && !wakeLock) {
+        wakeLock = await navigator.wakeLock.request("screen");
+        wakeLock.addEventListener("release", () => { wakeLock = null; });
+      }
+    } catch {
+      // Sin wake lock funciona igual; la pantalla puede apagarse sola.
+    }
+  }
+
+  function cameraErrorText(error) {
+    const name = error && error.name;
+    if (name === "NotAllowedError" || name === "SecurityError") {
+      return "No hay permiso para usar la cámara. Habilitalo para este sitio en los ajustes del navegador y reintentá.";
+    }
+    if (name === "NotFoundError" || name === "OverconstrainedError") {
+      return "No se encontró una cámara en este celular.";
+    }
+    if (name === "NotReadableError") {
+      return "Otra aplicación está usando la cámara. Cerrala y reintentá.";
+    }
+    return "No se pudo abrir la cámara. Reintentá.";
+  }
+
+  async function openCamera() {
+    const next = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } }
+    });
+    const track = next.getVideoTracks()[0];
+    try {
+      // Prioriza nitidez sobre fluidez: lo que importa es la cara, no el movimiento.
+      track.contentHint = "detail";
+    } catch {}
+    track.addEventListener("ended", () => {
+      if (stream === next && document.visibilityState === "visible") {
+        restartCamera();
+      }
+    });
+    stream = next;
+    preview.srcObject = next;
+    preview.play().catch(() => {});
+    return track;
+  }
+
+  function closeCamera() {
+    if (stream) {
+      stream.getTracks().forEach((track) => track.stop());
+      stream = null;
+    }
+  }
+
+  // Reabre la cámara (al cambiar de lente o al volver de segundo plano) sin renegociar.
+  async function restartCamera() {
+    closeCamera();
+    try {
+      const track = await openCamera();
+      gate.hidden = true;
+      const sender = peer && peer.getSenders().find((item) => item.track === null || (item.track && item.track.kind === "video"));
+      if (sender && peer.connectionState !== "closed") {
+        await sender.replaceTrack(track);
+      } else {
+        connect();
+      }
+    } catch (error) {
+      showGate(cameraErrorText(error), "Reintentar");
+    }
+  }
+
+  function closePeer() {
+    clearTimeout(watchdogTimer);
+    clearTimeout(graceTimer);
+    if (channel) {
+      channel.onopen = channel.onclose = channel.onmessage = null;
+      channel = null;
+    }
+    if (peer) {
+      peer.onconnectionstatechange = null;
+      peer.close();
+      peer = null;
+    }
+    render();
+  }
+
+  function scheduleReconnect(text) {
+    closePeer();
+    if (stopped) {
+      return;
+    }
+    setLink("wait", text || "Conectando con la computadora…");
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(connect, RETRY_MS);
+  }
+
+  function waitForIceGathering(target) {
+    if (target.iceGatheringState === "complete") {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        target.removeEventListener("icegatheringstatechange", check);
+        resolve();
+      };
+      const check = () => {
+        if (target.iceGatheringState === "complete") {
+          done();
+        }
+      };
+      const timer = setTimeout(done, ICE_GATHER_TIMEOUT_MS);
+      target.addEventListener("icegatheringstatechange", check);
+    });
+  }
+
+  async function tuneSender(sender) {
+    try {
+      const params = sender.getParameters();
+      params.degradationPreference = "maintain-resolution";
+      if (params.encodings && params.encodings[0]) {
+        params.encodings[0].maxBitrate = MAX_VIDEO_BITRATE;
+      }
+      await sender.setParameters(params);
+    } catch {}
+  }
+
+  function expireCode() {
+    stopped = true;
+    clearTimeout(relayTimer);
+    closePeer();
+    closeCamera();
+    setLink("error", "Código vencido");
+    showGate("Este código ya no sirve. Escaneá de nuevo el QR que muestra la computadora.", null);
+  }
+
+  function switchToRelay() {
+    if (mode === "relay" || stopped) {
+      return;
+    }
+    mode = "relay";
+    closePeer();
+    setLink("wait", "Conectando el video por la conexión de respaldo…");
+    startRelay();
+  }
+
+  function startRelay() {
+    if (relayRunning || stopped || mode !== "relay") {
+      return;
+    }
+    relayRunning = true;
+    clearTimeout(relayTimer);
+    relayTick();
+  }
+
+  function captureFrame() {
+    const width = preview.videoWidth;
+    const height = preview.videoHeight;
+    if (!stream || !width || !height) {
+      return Promise.resolve(null);
+    }
+    const scale = Math.min(1, RELAY_MAX_SIDE / Math.max(width, height));
+    relayCanvas.width = Math.round(width * scale);
+    relayCanvas.height = Math.round(height * scale);
+    relayCanvas.getContext("2d").drawImage(preview, 0, 0, relayCanvas.width, relayCanvas.height);
+    return new Promise((resolve) => relayCanvas.toBlob(resolve, "image/jpeg", RELAY_JPEG_QUALITY));
+  }
+
+  function relayLost(text) {
+    relayConnected = false;
+    setLink("wait", text);
+    render();
+    return RETRY_MS;
+  }
+
+  async function relayTick() {
+    if (stopped || mode !== "relay" || document.visibilityState !== "visible") {
+      // En segundo plano no se manda nada; al volver, visibilitychange lo retoma.
+      relayRunning = false;
+      relayConnected = false;
+      render();
+      return;
+    }
+    const startedAt = performance.now();
+    let delay = RELAY_MIN_INTERVAL_MS;
+    try {
+      const frame = await captureFrame();
+      if (frame) {
+        const response = await fetch("/frame?t=" + encodeURIComponent(token), {
+          method: "POST",
+          headers: { "Content-Type": "image/jpeg" },
+          body: frame
+        });
+        if (response.status === 403) {
+          relayRunning = false;
+          expireCode();
+          return;
+        }
+        if (response.status === 503) {
+          delay = relayLost("En la computadora, abrí «Escanear» y elegí la cámara «Celular (QR)».");
+        } else if (!response.ok) {
+          delay = relayLost("La computadora no respondió. Reintentando…");
+        } else {
+          const payload = await response.json();
+          applyRemoteState(payload && payload.state);
+          if (!relayConnected) {
+            relayConnected = true;
+            setLink("ok", "Conectado (respaldo)");
+          }
+          render();
+          delay = Math.max(0, RELAY_MIN_INTERVAL_MS - (performance.now() - startedAt));
+        }
+      }
+    } catch {
+      delay = relayLost("No se encuentra la computadora. Reintentando…");
+    }
+    relayTimer = setTimeout(relayTick, delay);
+  }
+
+  async function connect() {
+    clearTimeout(retryTimer);
+    if (mode === "relay") {
+      startRelay();
+      return;
+    }
+    if (connecting || stopped || !stream) {
+      return;
+    }
+    connecting = true;
+    closePeer();
+    const current = new RTCPeerConnection({ iceServers: [] });
+    peer = current;
+    try {
+      const sender = current.addTrack(stream.getVideoTracks()[0], stream);
+      const control = current.createDataChannel("control");
+      channel = control;
+      control.onopen = () => {
+        setLink("ok", "Conectado");
+        render();
+      };
+      control.onclose = () => render();
+      control.onmessage = (event) => {
+        try {
+          applyRemoteState(JSON.parse(event.data));
+          render();
+        } catch {}
+      };
+      let reachedConnected = false;
+      current.onconnectionstatechange = () => {
+        if (peer !== current) {
+          return;
+        }
+        const state = current.connectionState;
+        clearTimeout(graceTimer);
+        if (state === "connected") {
+          reachedConnected = true;
+          clearTimeout(watchdogTimer);
+        } else if (state === "failed" || state === "closed") {
+          // Nunca llegó a conectar: la red no deja pasar el video directo.
+          if (reachedConnected) {
+            scheduleReconnect("Se cortó la conexión. Reconectando…");
+          } else {
+            switchToRelay();
+          }
+        } else if (state === "disconnected") {
+          graceTimer = setTimeout(() => {
+            if (peer === current) {
+              scheduleReconnect("Se cortó la conexión. Reconectando…");
+            }
+          }, DISCONNECT_GRACE_MS);
+        }
+      };
+
+      await current.setLocalDescription(await current.createOffer());
+      await waitForIceGathering(current);
+      const response = await fetch("/offer?t=" + encodeURIComponent(token), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sdp: current.localDescription.sdp })
+      });
+      if (peer !== current) {
+        return;
+      }
+      if (response.status === 403) {
+        expireCode();
+        return;
+      }
+      if (response.status === 503) {
+        let reason = "";
+        try {
+          reason = (await response.json()).error;
+        } catch {}
+        scheduleReconnect(
+          reason === "local-network-blocked"
+            ? "La computadora tiene bloqueada la red local. Seguí el aviso que aparece en su pantalla."
+            : "En la computadora, abrí «Escanear» y elegí la cámara «Celular (QR)»."
+        );
+        return;
+      }
+      if (!response.ok) {
+        scheduleReconnect("La computadora no respondió. Reintentando…");
+        return;
+      }
+      const answer = await response.json();
+      await current.setRemoteDescription({ type: "answer", sdp: answer.sdp });
+      tuneSender(sender);
+      if (current.connectionState !== "connected") {
+        setLink("wait", "Estableciendo el video…");
+      }
+      watchdogTimer = setTimeout(() => {
+        if (peer === current && current.connectionState !== "connected") {
+          switchToRelay();
+        }
+      }, RELAY_FALLBACK_MS);
+    } catch {
+      if (peer === current) {
+        scheduleReconnect("No se encuentra la computadora. Revisá que estén en la misma red Wi‑Fi.");
+      }
+    } finally {
+      connecting = false;
+    }
+  }
+
+  async function start() {
+    gate.hidden = true;
+    setLink("wait", "Abriendo la cámara…");
+    try {
+      await openCamera();
+    } catch (error) {
+      showGate(cameraErrorText(error), "Activar cámara");
+      return;
+    }
+    keepAwake();
+    setLink("wait", "Conectando con la computadora…");
+    connect();
+  }
+
+  scanButton.addEventListener("click", () => {
+    if (!isConnected()) {
+      return;
+    }
+    const type = scanButton.dataset.mode === "cancel" ? "cancel" : "scan";
+    if (mode === "relay") {
+      fetch("/command?t=" + encodeURIComponent(token), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type })
+      }).catch(() => {});
+      return;
+    }
+    channel.send(JSON.stringify({ type }));
+  });
+
+  flipButton.addEventListener("click", () => {
+    if (stopped) {
+      return;
+    }
+    facing = facing === "environment" ? "user" : "environment";
+    restartCamera();
+  });
+
+  gateButton.addEventListener("click", () => {
+    if (!stopped) {
+      start();
+    }
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible" || stopped) {
+      return;
+    }
+    keepAwake();
+    const track = stream && stream.getVideoTracks()[0];
+    if (!track || track.readyState === "ended") {
+      // El sistema cerró la cámara mientras la página estaba en segundo plano.
+      restartCamera();
+    } else if (mode === "relay") {
+      startRelay();
+    } else if (!peer || peer.connectionState !== "connected") {
+      connect();
+    }
+  });
+
+  render();
+  if (!token) {
+    stopped = true;
+    setLink("error", "Falta el código");
+    showGate("Abrí esta página escaneando el QR que muestra la computadora.", null);
+  } else if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.RTCPeerConnection) {
+    stopped = true;
+    setLink("error", "Navegador no compatible");
+    showGate("Este navegador no permite usar la cámara desde una página. Probá con Safari (iPhone) o Chrome (Android).", null);
+  } else {
+    start();
+  }
+})();
+</script>
+</body>
+</html>

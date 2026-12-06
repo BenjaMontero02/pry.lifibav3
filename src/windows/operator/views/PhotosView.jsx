@@ -37,7 +37,8 @@ export default function PhotosView({
   onClearPhotosSearch,
   onPhotosScroll,
   onShowMorePhotos,
-  onOpenPhoto
+  onOpenPhoto,
+  photoImport
 }) {
   const [photoStatusFilter, setPhotoStatusFilter] = useState("all");
 
@@ -62,6 +63,11 @@ export default function PhotosView({
     : "No se encontraron fotos en la carpeta.";
   const sourcepadWatchStatus = photosMeta.sourcepadWatchStatus || {};
   const thumbnailPrewarm = photosMeta.thumbnailPrewarm || sourcepadWatchStatus.thumbnailPrewarm || {};
+  const importProgress = photoImport.progress;
+  const importTotal = Number(importProgress?.total || 0);
+  const importDone = Math.min(importTotal, Number(importProgress?.done || 0));
+  const importPercent = importTotal > 0 ? Math.round((importDone / importTotal) * 100) : 0;
+  const importOutcome = photoImport.outcome;
 
   const handleStatusFilterSelect = (nextStatusFilter) => {
     setPhotoStatusFilter(nextStatusFilter);
@@ -106,6 +112,15 @@ export default function PhotosView({
         >
           {photosLoading ? "Recargando..." : "Recargar lista"}
         </button>
+        <button
+          type="button"
+          className="btn btn-secondary"
+          onClick={photoImport.handleImport}
+          disabled={!photosPath || photoImport.importing || clearingIndex}
+          title="Trae las fotos de otra carpeta (la tarjeta de la cámara) sin pisar las que ya están"
+        >
+          {photoImport.importing ? "Importando..." : "Importar fotos..."}
+        </button>
 
         <form
           className="photos-search"
@@ -139,6 +154,40 @@ export default function PhotosView({
           ) : null}
         </form>
       </div>
+
+      {photoImport.importing && importProgress ? (
+        <div className="photos-import" role="status" aria-live="polite">
+          <div className="index-progress">
+            <div className="index-progress-track" aria-hidden="true">
+              <span className="index-progress-bar" style={{ width: `${importPercent}%` }} />
+            </div>
+            <p className="meta">
+              {importProgress.mode === "copy" ? "Copiando" : "Moviendo"} fotos: {formatCount(importDone)} de{" "}
+              {formatCount(importTotal)}
+              {importProgress.name ? ` - ${importProgress.name}` : ""}
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={photoImport.handleCancel}
+            disabled={photoImport.cancelling}
+          >
+            {photoImport.cancelling ? "Cancelando..." : "Cancelar"}
+          </button>
+        </div>
+      ) : importOutcome ? (
+        <div className={`photos-import photos-import-${importOutcome.type}`} aria-live="polite">
+          <ul className="photos-import-lines">
+            {importOutcome.lines.map((line) => (
+              <li key={line}>{line}</li>
+            ))}
+          </ul>
+          <button type="button" className="btn btn-secondary btn-inline" onClick={photoImport.dismissOutcome}>
+            Cerrar
+          </button>
+        </div>
+      ) : null}
 
       <div className="photos-status-filters" role="group" aria-label="Filtrar fotos por estado">
         {PHOTO_STATUS_FILTERS.map((filter) => {

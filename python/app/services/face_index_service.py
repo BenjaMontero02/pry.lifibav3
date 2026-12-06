@@ -97,6 +97,12 @@ DEFAULT_DET_SIZE = (640, 640)
 # y SCRFD fusiona ambas pasadas con NMS.
 DETECTION_SIZE = (1024, 1024)
 LARGE_IMAGE_DETECTION_SIZE = (2048, 2048)
+# En el otro extremo, SCRFD deja de ver las caras que ocupan mas de ~450 px de
+# su entrada: a 1024, un jugador pegado a la camara (cara de 500+ px en un frame
+# de 1280) o un retrato cerrado daban "sin caras" con el puntaje en cero. Esta
+# pasada chica las cubre; medido con fotos reales, las demas caras salen iguales
+# y la deteccion tarda ~5% mas.
+CLOSE_UP_DETECTION_SIZE = (640, 640)
 # Lado mayor (px) a partir del cual se agrega la pasada grande.
 LARGE_IMAGE_MIN_SIDE = 1600
 
@@ -316,7 +322,7 @@ def get_face_analyzer():
 def detection_sizes_for(image, detection_mode=DETECTION_MODE_STANDARD):
     height, width = image.shape[:2]
     longest_side = max(height, width)
-    sizes = [DETECTION_SIZE]
+    sizes = [CLOSE_UP_DETECTION_SIZE, DETECTION_SIZE]
     if longest_side >= LARGE_IMAGE_MIN_SIDE:
         sizes.append(LARGE_IMAGE_DETECTION_SIZE)
     if detection_mode == DETECTION_MODE_PRECISE and longest_side >= PRECISE_IMAGE_MIN_SIDE:

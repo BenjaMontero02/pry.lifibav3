@@ -12,18 +12,50 @@ const INVOKE_CHANNELS = new Set([
   "index:get-status",
   "index:clear",
   "photos:open-external",
+  "photos:import-from-folder",
+  "photos:cancel-import",
   "player:set-preview-photos",
   "player:get-preview-photos",
+  "player:navigate",
+  "player:get-screensaver",
+  "player:set-screensaver",
+  "player:get-screensaver-photos",
   "player:set-scan-prompt",
-  "print:send"
+  "print:list-printers",
+  "print:get-printer-options",
+  "print:set-printers",
+  "print:enqueue",
+  "print:get-queue",
+  "print:cancel-job",
+  "print:cancel-queued",
+  "print:retry-job",
+  "print:move-job",
+  "print:clear-finished",
+  "print:test-page",
+  "print:test-queue",
+  "print:printer-command",
+  "print:get-job-state",
+  "phone-camera:start",
+  "phone-camera:stop",
+  "phone-camera:answer",
+  "phone-camera:relay-state",
+  "phone-camera:open-network-settings"
 ]);
 const EVENT_CHANNELS = new Set([
   "python:progress",
   "player:preview-photos",
+  "player:active-index",
+  "player:screensaver",
   "player:scan-prompt",
   "sourcepad:changed",
   "sourcepad:watch-error",
-  "sourcepad:thumbnail-progress"
+  "sourcepad:thumbnail-progress",
+  "photos:import-progress",
+  "print:queue-changed",
+  "phone-camera:offer",
+  "phone-camera:changed",
+  "phone-camera:frame",
+  "phone-camera:command"
 ]);
 const PYTHON_ACTIONS = new Set(["ping", "index_photos", "find_player", "preview_face"]);
 

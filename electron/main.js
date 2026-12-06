@@ -2,22 +2,47 @@ const path = require("path");
 const { pathToFileURL, fileURLToPath } = require("url");
 const fs = require("fs");
 const { createHash } = require("crypto");
-const { app, BrowserWindow, dialog, ipcMain, nativeImage, net, protocol, screen, session, shell } = require("electron");
+const {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  nativeImage,
+  net,
+  powerSaveBlocker,
+  protocol,
+  screen,
+  session,
+  shell
+} = require("electron");
 const Database = require("better-sqlite3");
 const { createPythonBridge } = require("./python-bridge");
-const { printPhotos } = require("./print-service");
+const cups = require("./cups");
+const { createPrintQueue } = require("./print-queue");
+const { recommendedPrinterSettings } = require("./printer-presets");
+const { createPhoneCameraServer } = require("./phone-camera");
+const { resolvePlayerNavigation, clampIndex } = require("./player-navigation");
+const { createPhotoImporter, scanImportFolder, describeFolderOverlap } = require("./photo-import");
 
 let db = null;
 let pythonBridge = null;
+let printQueue = null;
+let phoneCamera = null;
+// Ofertas WebRTC del celular que esperan la respuesta de la ventana del operador.
+const pendingPhoneOffers = new Map();
+let phoneOfferSeq = 0;
 let operatorWindow = null;
 let playerWindow = null;
-let playerPreviewPayload = { photos: [], updatedAt: null };
+// activeIndex: la foto que esta mostrando la pantalla del jugador.
+let playerPreviewPayload = { photos: [], updatedAt: null, activeIndex: 0 };
 let photoListCache = { sourcePath: null, loadedAt: 0, photos: [] };
 // Se incrementa en cada invalidacion: un listado que empezo antes no se cachea.
 let photoListCacheGeneration = 0;
 let photoIndexStatusVersion = 0;
 let photoIndexStatusRowsCache = { version: -1, sourceKey: null, rows: null };
 let photoIndexPipelineBusy = false;
+// Importacion de fotos en curso (una a la vez). cancelRequested la corta entre foto y foto.
+let photoImportState = null;
 let sourcepadWatcher = null;
 let sourcepadRescanTimer = null;
 let sourcepadRescanInFlight = null;
@@ -56,8 +81,15 @@ let thumbnailPrewarmStats = {
 };
 
 const isDev = !app.isPackaged;
+// Celular como camara: Chromium esconde las IP locales de WebRTC detras de nombres
+// mDNS (.local) que un celular en un hotspot no siempre resuelve. Las ventanas son
+// propias y la conexion es solo de red local, asi que se publican las IP reales.
+app.commandLine.appendSwitch("disable-features", "WebRtcHideLocalIpsWithMdns");
 const SOURCE_PATH_CONFIG_KEY = "add source";
 const PLAYER_PREVIEW_CONFIG_KEY = "player preview photos";
+// Protector de pantalla del jugador: "1" = mientras no se muestra ninguna foto
+// elegida, pasan solas las fotos del evento.
+const PLAYER_SCREENSAVER_CONFIG_KEY = "player.screensaver";
 const INDEX_FACE_SIZE_CONFIG_KEY = "index.faceSizePx";
 const INDEX_FACE_DET_SCORE_CONFIG_KEY = "index.faceDetScore";
 // Calidad minima (norma AdaFace) de las caras que puede devolver una busqueda. 0 = apagado.
@@ -67,6 +99,36 @@ const MIN_FACE_QUALITY_MAX = 30;
 // encuentra caras mas chicas a cambio de un analisis 1.5-3 veces mas lento.
 const INDEX_DETECTION_MODE_CONFIG_KEY = "index.detectionMode";
 const DETECTION_MODES = ["standard", "precise"];
+// Impresoras que usa la cola, con las opciones de driver elegidas en Ajustes:
+// JSON [{ name, displayName, enabled, scaling, margins, offsetX, offsetY, options: { PageSize: "4x6", ... } }].
+const PRINTERS_CONFIG_KEY = "print.printers";
+const PRINT_SCALING_MODES = ["fit", "fill", "none"];
+// Márgenes de la hoja: "even" iguales en los cuatro lados, "minimal" lo justo
+// para el área imprimible (parejos de a pares: arriba = abajo, izquierda = derecha).
+const PRINT_MARGIN_MODES = ["even", "minimal"];
+// Corrección de centrado por impresora, en milímetros: cuánto correr la foto
+// hacia la derecha (offsetX) y hacia abajo (offsetY) si esa impresora la deja
+// corrida. Negativo: izquierda / arriba.
+const PRINT_OFFSET_MAX_MM = 15;
+
+function sanitizePrintOffsetMm(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return 0;
+  const clamped = Math.max(-PRINT_OFFSET_MAX_MM, Math.min(PRINT_OFFSET_MAX_MM, number));
+  return Math.round(clamped * 2) / 2;
+}
+// Las hojas armadas para imprimir (PDF) y las fotos convertidas se borran a los
+// pocos días: en un evento se acumulan cientos.
+const PRINT_CACHE_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000;
+const MAX_PRINT_COPIES = 20;
+// Carpeta de la ultima foto usada para una prueba de impresion: el selector vuelve ahi.
+const PRINT_TEST_DIR_CONFIG_KEY = "print.testPhotoDir";
+const PRINT_QUEUE_TEST_PHOTOS = 3;
+// Ultima carpeta desde la que se importaron fotos: el selector vuelve ahi (la
+// tarjeta de la camara se monta siempre con el mismo nombre).
+const IMPORT_LAST_DIR_CONFIG_KEY = "import.lastDir";
+const IMPORT_PROGRESS_INTERVAL_MS = 150;
+const PRINT_TEST_EXTENSIONS = ["jpg", "jpeg", "png", "heic", "heif", "webp", "tif", "tiff", "gif", "bmp"];
 const MAX_SCAN_PROMPT_CHARS = 120;
 const SOURCE_PHOTO_SCHEME = "sourcephoto";
 const SOURCE_THUMB_SCHEME = "sourcethumb";
@@ -90,6 +152,7 @@ let thumbnailPrunePromise = null;
 // Permisos del navegador que se conceden a las ventanas propias. "media" es la camara
 // (getUserMedia y los labels de enumerateDevices); "fullscreen" lo usa el jugador.
 const APP_GRANTED_PERMISSIONS = new Set(["media", "fullscreen"]);
+const PHONE_OFFER_TIMEOUT_MS = 15_000;
 const PHOTO_STATUS_FILTERS = new Set(["all", "pending", "indexed", "no_faces", "faces_filtered", "error"]);
 // Tiene que coincidir con IMAGE_EXTENSIONS de python/app/services/file_service.py:
 // una extension que se lista aca pero Python no indexa queda "pendiente" para
@@ -104,6 +167,15 @@ const SOURCE_IMAGE_EXTENSIONS = new Set([
   ".tif",
   ".tiff"
 ]);
+
+// RAW de camara (modo RAW + JPG). La app no los usa: el importador no los copia
+// y, al mover, los borra del origen cuando su JPG ya quedo en el evento.
+const RAW_PHOTO_EXTENSIONS = new Set([".nef"]);
+
+function isRawPhotoName(fileName) {
+  const name = String(fileName || "");
+  return !name.startsWith("._") && RAW_PHOTO_EXTENSIONS.has(path.extname(name).toLowerCase());
+}
 
 function isSourceImageName(fileName) {
   // "._foto.jpg" son metadatos de macOS (AppleDouble); Python tampoco los indexa.
@@ -196,6 +268,25 @@ function clearPhotoListCache(sourcePath = null) {
   if (normalizeComparablePath(currentSourcePath) === normalizeComparablePath(sourcePath)) {
     photoListCache = { sourcePath: null, loadedAt: 0, photos: [] };
   }
+}
+
+// Mientras la app este abierta la computadora no se suspende: en un evento nadie
+// la toca durante horas (indexar, importar, imprimir, recibir escaneos) y una
+// notebook dormida corta todo. La pantalla si puede apagarse. Al cerrar la app
+// el bloqueo se libera (y el sistema lo libera igual si el proceso muere).
+let systemAwakeBlockerId = null;
+
+function keepSystemAwake() {
+  if (systemAwakeBlockerId === null || !powerSaveBlocker.isStarted(systemAwakeBlockerId)) {
+    systemAwakeBlockerId = powerSaveBlocker.start("prevent-app-suspension");
+  }
+}
+
+function releaseSystemAwake() {
+  if (systemAwakeBlockerId !== null && powerSaveBlocker.isStarted(systemAwakeBlockerId)) {
+    powerSaveBlocker.stop(systemAwakeBlockerId);
+  }
+  systemAwakeBlockerId = null;
 }
 
 function broadcastToAllWindows(channel, payload) {
@@ -935,6 +1026,43 @@ function focusOperatorWindow() {
   operatorWindow.focus();
 }
 
+// Celular como camara: el servidor local recibe la oferta WebRTC del celular y
+// la ventana del operador (que es quien recibe el video) arma la respuesta.
+function forwardPhoneOfferToOperator(sdp) {
+  return new Promise((resolve, reject) => {
+    if (!operatorWindow || operatorWindow.isDestroyed()) {
+      reject(new Error("Operator window is not available."));
+      return;
+    }
+    phoneOfferSeq += 1;
+    const id = phoneOfferSeq;
+    const timeoutId = setTimeout(() => {
+      pendingPhoneOffers.delete(id);
+      reject(new Error("Operator window did not answer the phone offer."));
+    }, PHONE_OFFER_TIMEOUT_MS);
+    pendingPhoneOffers.set(id, { resolve, reject, timeoutId });
+    operatorWindow.webContents.send("phone-camera:offer", { id, sdp });
+  });
+}
+
+function sendToOperatorWindow(channel, payload) {
+  if (operatorWindow && !operatorWindow.isDestroyed()) {
+    operatorWindow.webContents.send(channel, payload);
+  }
+}
+
+function createAppPhoneCamera() {
+  return createPhoneCameraServer({
+    certDir: path.join(app.getPath("userData"), "phone-camera"),
+    onOffer: forwardPhoneOfferToOperator,
+    onChange: (info) => sendToOperatorWindow("phone-camera:changed", info),
+    // Respaldo por HTTPS: los cuadros y los pedidos del celular van directo a
+    // la ventana del operador, que arma con ellos el mismo <video> de siempre.
+    onFrame: (jpeg) => sendToOperatorWindow("phone-camera:frame", jpeg),
+    onCommand: (type) => sendToOperatorWindow("phone-camera:command", { type })
+  });
+}
+
 // Solo las ventanas propias (archivos de la app o el dev server) reciben permisos,
 // y solo los de APP_GRANTED_PERMISSIONS. El resto se niega.
 function configureSessionPermissions() {
@@ -991,6 +1119,79 @@ function setConfigurationValue(configKey, configValue) {
   ).run(configKey, configValue);
 }
 
+function sanitizePrinterConfigs(input) {
+  const seen = new Set();
+  const configs = [];
+  for (const raw of Array.isArray(input) ? input : []) {
+    const name = typeof raw?.name === "string" ? raw.name.trim() : "";
+    if (!cups.isSafePrinterName(name) || seen.has(name)) {
+      continue;
+    }
+    seen.add(name);
+    const options = {};
+    if (raw.options && typeof raw.options === "object") {
+      for (const [key, value] of Object.entries(raw.options)) {
+        if (cups.isSafeOptionToken(key) && cups.isSafeOptionToken(String(value))) {
+          options[key] = String(value);
+        }
+      }
+    }
+    configs.push({
+      name,
+      displayName: typeof raw.displayName === "string" ? raw.displayName.slice(0, 120) : name,
+      enabled: raw.enabled !== false,
+      scaling: PRINT_SCALING_MODES.includes(raw.scaling) ? raw.scaling : "fit",
+      margins: PRINT_MARGIN_MODES.includes(raw.margins) ? raw.margins : "even",
+      offsetX: sanitizePrintOffsetMm(raw.offsetX),
+      offsetY: sanitizePrintOffsetMm(raw.offsetY),
+      options
+    });
+  }
+  return configs;
+}
+
+function getPrinterConfigs() {
+  try {
+    return sanitizePrinterConfigs(JSON.parse(getConfigurationValue(PRINTERS_CONFIG_KEY) || "[]"));
+  } catch {
+    return [];
+  }
+}
+
+function broadcastPrintQueue(state) {
+  if (operatorWindow && !operatorWindow.isDestroyed()) {
+    operatorWindow.webContents.send("print:queue-changed", state);
+  }
+}
+
+function printCacheDir() {
+  return path.join(app.getPath("userData"), "print-cache");
+}
+
+function prunePrintCache() {
+  const dir = printCacheDir();
+  const cutoff = Date.now() - PRINT_CACHE_MAX_AGE_MS;
+  try {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      const filePath = path.join(dir, entry.name);
+      if (fs.statSync(filePath).mtimeMs < cutoff) fs.rmSync(filePath, { force: true });
+    }
+  } catch {
+    // Sin carpeta de caché todavía: nada que limpiar.
+  }
+}
+
+function createAppPrintQueue() {
+  prunePrintCache();
+  return createPrintQueue({
+    cups,
+    getPrinterConfigs,
+    prepareJob: (photoPath, config) => cups.preparePrintJob({ photoPath, config, cacheDir: printCacheDir() }),
+    onChange: broadcastPrintQueue
+  });
+}
+
 function sanitizePlayerPreviewPhotos(inputPhotos) {
   return (Array.isArray(inputPhotos) ? inputPhotos : [])
     .filter((photo) => photo && typeof photo === "object")
@@ -1012,23 +1213,25 @@ function sanitizePlayerPreviewPhotos(inputPhotos) {
 function sanitizePlayerPreviewPayload(payload, fallbackUpdatedAt = null) {
   const rawUpdatedAt = payload?.updatedAt;
   const updatedAt = rawUpdatedAt === null || rawUpdatedAt === undefined ? NaN : Number(rawUpdatedAt);
+  const photos = sanitizePlayerPreviewPhotos(payload?.photos);
   return {
-    photos: sanitizePlayerPreviewPhotos(payload?.photos),
-    updatedAt: Number.isFinite(updatedAt) ? updatedAt : fallbackUpdatedAt
+    photos,
+    updatedAt: Number.isFinite(updatedAt) ? updatedAt : fallbackUpdatedAt,
+    activeIndex: clampIndex(payload?.activeIndex ?? 0, photos.length)
   };
 }
 
 function loadPlayerPreviewPayloadFromConfiguration() {
   const value = getConfigurationValue(PLAYER_PREVIEW_CONFIG_KEY);
   if (!value) {
-    playerPreviewPayload = { photos: [], updatedAt: null };
+    playerPreviewPayload = { photos: [], updatedAt: null, activeIndex: 0 };
     return;
   }
 
   try {
     playerPreviewPayload = sanitizePlayerPreviewPayload(JSON.parse(value));
   } catch {
-    playerPreviewPayload = { photos: [], updatedAt: null };
+    playerPreviewPayload = { photos: [], updatedAt: null, activeIndex: 0 };
   }
 }
 
@@ -1685,11 +1888,9 @@ function clearFaceIndex() {
   }
   invalidatePhotoIndexStatusCache();
 
-  playerPreviewPayload = { photos: [], updatedAt: Date.now() };
+  playerPreviewPayload = { photos: [], updatedAt: Date.now(), activeIndex: 0 };
   persistPlayerPreviewPayload(playerPreviewPayload);
-  if (playerWindow && !playerWindow.isDestroyed()) {
-    playerWindow.webContents.send("player:preview-photos", playerPreviewPayload);
-  }
+  broadcastToAllWindows("player:preview-photos", playerPreviewPayload);
 
   return {
     cleared: true,
@@ -1896,20 +2097,207 @@ function registerIpc() {
     return { opened: true, path: result.realPhotoPath };
   });
 
-  ipcMain.handle("print:send", async (_event, payload) => {
+  // Importar fotos: elegir una carpeta (la tarjeta, lo que dejo el fotografo) y
+  // llevar sus fotos a la carpeta del evento sin pisar las que ya estan.
+  ipcMain.handle("photos:import-from-folder", async (event) => {
+    if (photoImportState) {
+      throw new Error("Ya hay una importación en curso; esperá a que termine.");
+    }
+    const destDir = getSourcePathFromConfiguration({ required: true });
+    const parentWindow = BrowserWindow.fromWebContents(event.sender) || operatorWindow || null;
+    const state = { cancelRequested: false };
+    // Se toma antes de abrir el selector: un segundo clic no abre otro.
+    photoImportState = state;
+
+    try {
+      const lastDir = getConfigurationValue(IMPORT_LAST_DIR_CONFIG_KEY);
+      const picked = await dialog.showOpenDialog(parentWindow, {
+        title: "Carpeta con las fotos para importar",
+        buttonLabel: "Elegir carpeta",
+        defaultPath: lastDir && fs.existsSync(lastDir) ? lastDir : undefined,
+        properties: ["openDirectory"]
+      });
+      if (picked.canceled || !picked.filePaths || picked.filePaths.length === 0) {
+        return { canceled: true };
+      }
+
+      const importDir = path.resolve(picked.filePaths[0]);
+      const overlap = await describeFolderOverlap(importDir, destDir);
+      if (overlap === "same" || overlap === "inside") {
+        throw new Error("Esa carpeta ya es parte de la carpeta de fotos del evento: no hay nada para importar.");
+      }
+      if (overlap === "contains") {
+        throw new Error(
+          "La carpeta elegida contiene a la carpeta de fotos del evento. Elegí la carpeta donde están las fotos nuevas."
+        );
+      }
+      setConfigurationValue(IMPORT_LAST_DIR_CONFIG_KEY, importDir);
+
+      const scan = await scanImportFolder(importDir, {
+        isImageName: isSourceImageName,
+        isRawName: isRawPhotoName
+      });
+      if (scan.files.length === 0) {
+        return {
+          canceled: false,
+          empty: true,
+          importDir,
+          otherFiles: scan.otherFiles,
+          rawUnpaired: scan.rawUnpaired
+        };
+      }
+
+      const count = scan.files.length;
+      const rawPaired = scan.rawPairs.length;
+      const rawLines = [];
+      if (rawPaired > 0) {
+        rawLines.push(
+          "",
+          `Hay ${rawPaired} ${rawPaired === 1 ? "archivo RAW (.NEF) que tiene" : "archivos RAW (.NEF) que tienen"} su JPG: no se ${rawPaired === 1 ? "copia" : "copian"}. «Mover» ${rawPaired === 1 ? "lo" : "los"} borra de la carpeta de origen; «Copiar» ${rawPaired === 1 ? "lo" : "los"} deja.`
+        );
+      }
+      if (scan.rawUnpaired > 0) {
+        rawLines.push(
+          "",
+          `${scan.rawUnpaired} ${scan.rawUnpaired === 1 ? "archivo RAW (.NEF) no tiene JPG: queda" : "archivos RAW (.NEF) no tienen JPG: quedan"} en la carpeta de origen sin tocar.`
+        );
+      }
+      const choice = await dialog.showMessageBox(parentWindow, {
+        type: "question",
+        message: count === 1 ? "Importar 1 foto" : `Importar ${count} fotos`,
+        detail: [
+          `Desde: ${importDir}`,
+          `Hacia: ${destDir}`,
+          "",
+          "Si ya hay una foto con el mismo nombre no se pisa: la nueva se guarda con otro nombre (por ejemplo IMG_0001-2.JPG).",
+          "",
+          "«Mover» las saca de la carpeta de origen. «Copiar» las deja también ahí.",
+          ...rawLines
+        ].join("\n"),
+        buttons: ["Mover", "Copiar", "Cancelar"],
+        defaultId: 0,
+        cancelId: 2,
+        noLink: true
+      });
+      if (choice.response === 2) {
+        return { canceled: true };
+      }
+      const mode = choice.response === 1 ? "copy" : "move";
+
+      let lastProgressAt = 0;
+      const sendProgress = (progress, { force = false } = {}) => {
+        const now = Date.now();
+        if (!force && now - lastProgressAt < IMPORT_PROGRESS_INTERVAL_MS) {
+          return;
+        }
+        lastProgressAt = now;
+        broadcastToAllWindows("photos:import-progress", { ...progress, mode });
+      };
+      sendProgress({ done: 0, total: count, name: null }, { force: true });
+
+      const summary = await createPhotoImporter().importPhotos({
+        files: scan.files,
+        rawPairs: scan.rawPairs,
+        destDir,
+        mode,
+        isCancelled: () => state.cancelRequested,
+        onProgress: (progress) => sendProgress(progress, { force: progress.done === progress.total })
+      });
+
+      // El watcher ya aviso de los archivos nuevos; se fuerza un rescan por si no
+      // esta activo (carpeta de red, watcher caido).
+      clearPhotoListCache(destDir);
+      scheduleSourcepadRescan("import", 0);
+
+      return {
+        canceled: false,
+        empty: false,
+        importDir,
+        destDir,
+        otherFiles: scan.otherFiles,
+        rawPaired,
+        rawUnpaired: scan.rawUnpaired,
+        ...summary,
+        // La lista completa puede ser enorme (tarjeta desconectada a mitad): alcanza una muestra.
+        failedCount: summary.failed.length,
+        failed: summary.failed.slice(0, 5).map(({ name, message }) => ({ name, message }))
+      };
+    } finally {
+      if (photoImportState === state) {
+        photoImportState = null;
+      }
+    }
+  });
+
+  ipcMain.handle("photos:cancel-import", async () => {
+    if (!photoImportState) {
+      return { cancelling: false };
+    }
+    photoImportState.cancelRequested = true;
+    return { cancelling: true };
+  });
+
+  ipcMain.handle("print:list-printers", async () => {
+    const configs = getPrinterConfigs();
+    const systemPrinters = await cups.listPrinters();
+    return {
+      configs,
+      printers: systemPrinters.map((printer) => ({
+        name: printer.name,
+        displayName: printer.displayName,
+        model: printer.model,
+        genericDriver: printer.genericDriver,
+        state: printer.state === "idle" && printer.blocked ? "stopped" : printer.state,
+        message: printer.message,
+        accepting: printer.accepting
+      }))
+    };
+  });
+
+  ipcMain.handle("print:get-printer-options", async (_event, payload) => {
+    const name = String(payload?.name || "");
+    if (!cups.isSafePrinterName(name)) {
+      throw new Error("Nombre de impresora invalido.");
+    }
+    const options = await cups.getPrinterOptions(name);
+    return {
+      name,
+      options,
+      commands: cups.getPrinterCommands(name),
+      recommended: recommendedPrinterSettings(options)
+    };
+  });
+
+  // Mantenimiento del cabezal (test de inyectores, limpieza) para las
+  // impresoras cuyo driver lo acepta por CUPS.
+  ipcMain.handle("print:printer-command", async (_event, payload) => {
+    const name = String(payload?.name || "");
+    const command = String(payload?.command || "");
+    if (!cups.isSafePrinterName(name)) {
+      throw new Error("Nombre de impresora invalido.");
+    }
+    const jobId = await cups.runPrinterCommand(name, command);
+    printQueue?.refresh();
+    return { jobId };
+  });
+
+  ipcMain.handle("print:set-printers", async (_event, payload) => {
+    const configs = sanitizePrinterConfigs(payload?.printers);
+    setConfigurationValue(PRINTERS_CONFIG_KEY, JSON.stringify(configs));
+    printQueue?.refresh();
+    return { configs };
+  });
+
+  ipcMain.handle("print:enqueue", async (_event, payload) => {
     const requestedPhotos = Array.isArray(payload?.photos) ? payload.photos : [];
-    const photoPaths = [];
+    const copies = Math.max(1, Math.min(MAX_PRINT_COPIES, Math.floor(Number(payload?.copies) || 1)));
+    const items = [];
     const seenPaths = new Set();
     let skipped = 0;
 
     for (const photo of requestedPhotos) {
       const candidatePath = typeof photo === "string" ? photo : String(photo?.photoPath || "");
-      if (!candidatePath) {
-        skipped += 1;
-        continue;
-      }
-
-      const result = validateSourceImagePath(candidatePath);
+      const result = candidatePath ? validateSourceImagePath(candidatePath) : { ok: false };
       if (!result.ok) {
         skipped += 1;
         continue;
@@ -1918,21 +2306,153 @@ function registerIpc() {
         continue;
       }
       seenPaths.add(result.realPhotoPath);
-      photoPaths.push(result.realPhotoPath);
+      const displayNumber = photo?.displayNumber == null ? NaN : Number(photo.displayNumber);
+      items.push({
+        photoPath: result.realPhotoPath,
+        displayNumber: Number.isFinite(displayNumber) ? displayNumber : null
+      });
     }
 
-    if (photoPaths.length === 0) {
+    if (items.length === 0) {
       throw new Error("Ninguna de las fotos seleccionadas existe dentro de la carpeta configurada.");
     }
+    if (!getPrinterConfigs().some((config) => config.enabled)) {
+      throw new Error("No hay impresoras activas: configuralas en Ajustes > Impresoras.");
+    }
 
+    const jobIds = printQueue.enqueue(items, copies);
+    return { photos: items.length, copies, jobs: jobIds.length, skipped };
+  });
+
+  ipcMain.handle("print:get-queue", async () => {
+    printQueue.refresh();
+    return printQueue.snapshot();
+  });
+
+  ipcMain.handle("print:cancel-job", async (_event, payload) => ({
+    cancelled: await printQueue.cancel(String(payload?.id || ""))
+  }));
+
+  ipcMain.handle("print:cancel-queued", async () => ({ cancelled: printQueue.cancelQueued() }));
+
+  ipcMain.handle("print:retry-job", async (_event, payload) => ({
+    retried: printQueue.retry(String(payload?.id || ""))
+  }));
+
+  ipcMain.handle("print:move-job", async (_event, payload) => ({
+    moved: await printQueue.moveToAnotherPrinter(String(payload?.id || ""))
+  }));
+
+  // Pagina de prueba: una foto cualquiera del disco (o de Fotos, desde el
+  // selector de macOS) directo a una impresora, con los ajustes que el operador
+  // tiene en pantalla aunque no los haya guardado. No pasa por la cola: la
+  // prueba es de esa impresora en particular.
+  // Prueba de la cola: hasta 3 fotos cualquiera (si se elige menos, se
+  // repiten) entran a la cola de verdad, con los ajustes guardados, y cada una
+  // sale por la impresora activa que esté libre.
+  ipcMain.handle("print:test-queue", async () => {
+    const enabled = getPrinterConfigs().filter((config) => config.enabled);
+    if (enabled.length === 0) {
+      throw new Error("No hay impresoras activas guardadas: activalas y tocá Guardar impresoras.");
+    }
+
+    const savedDir = getConfigurationValue(PRINT_TEST_DIR_CONFIG_KEY);
+    const defaultPath = savedDir && fs.existsSync(savedDir) ? savedDir : app.getPath("pictures");
     const parentWindow = operatorWindow && !operatorWindow.isDestroyed() ? operatorWindow : null;
-    const result = await printPhotos({ photoPaths, parentWindow });
+    const result = await dialog.showOpenDialog(parentWindow, {
+      title: `Elegí hasta ${PRINT_QUEUE_TEST_PHOTOS} fotos de prueba`,
+      buttonLabel: "Mandar a la cola",
+      defaultPath,
+      properties: ["openFile", "multiSelections"],
+      filters: [{ name: "Fotos", extensions: PRINT_TEST_EXTENSIONS }]
+    });
+    const chosen = (result.filePaths || []).slice(0, PRINT_QUEUE_TEST_PHOTOS);
+    if (result.canceled || chosen.length === 0) {
+      return { cancelled: true };
+    }
+    setConfigurationValue(PRINT_TEST_DIR_CONFIG_KEY, path.dirname(chosen[0]));
 
+    const items = Array.from({ length: PRINT_QUEUE_TEST_PHOTOS }, (_value, index) => {
+      const photoPath = chosen[index % chosen.length];
+      return { photoPath, fileName: `Prueba ${index + 1} - ${path.basename(photoPath)}`, displayNumber: null };
+    });
+    printQueue.enqueue(items, 1);
     return {
-      ...result,
-      count: photoPaths.length,
-      skipped
+      cancelled: false,
+      count: items.length,
+      printers: enabled.map((config) => config.displayName || config.name)
     };
+  });
+
+  ipcMain.handle("print:test-page", async (_event, payload) => {
+    const [config] = sanitizePrinterConfigs([{ ...(payload?.printer || {}), enabled: true }]);
+    if (!config) {
+      throw new Error("Nombre de impresora invalido.");
+    }
+
+    const savedDir = getConfigurationValue(PRINT_TEST_DIR_CONFIG_KEY);
+    const defaultPath = savedDir && fs.existsSync(savedDir) ? savedDir : app.getPath("pictures");
+    const parentWindow = operatorWindow && !operatorWindow.isDestroyed() ? operatorWindow : null;
+    const result = await dialog.showOpenDialog(parentWindow, {
+      title: `Foto de prueba para ${config.displayName}`,
+      buttonLabel: "Imprimir prueba",
+      defaultPath,
+      properties: ["openFile"],
+      filters: [{ name: "Fotos", extensions: PRINT_TEST_EXTENSIONS }]
+    });
+    if (result.canceled || !result.filePaths?.[0]) {
+      return { cancelled: true };
+    }
+
+    const photoPath = result.filePaths[0];
+    setConfigurationValue(PRINT_TEST_DIR_CONFIG_KEY, path.dirname(photoPath));
+    const prepared = await cups.preparePrintJob({ photoPath, config, cacheDir: printCacheDir() });
+    const jobId = await cups.submitJob({
+      printerName: config.name,
+      filePath: prepared.filePath,
+      title: `Prueba - ${path.basename(photoPath)}`,
+      options: prepared.options
+    });
+    printQueue?.refresh();
+    return { cancelled: false, jobId, fileName: path.basename(photoPath) };
+  });
+
+  // Seguimiento de un trabajo puntual (la prueba de impresion): estado del
+  // trabajo en CUPS y de la impresora, para explicar por que no sale.
+  ipcMain.handle("print:get-job-state", async (_event, payload) => {
+    const jobId = String(payload?.jobId || "");
+    const match = jobId.match(/^(.+)-(\d+)$/);
+    if (!match || !cups.isSafePrinterName(match[1])) {
+      throw new Error("Trabajo invalido.");
+    }
+    const printerName = match[1];
+    const [states, printers] = await Promise.all([
+      cups.getJobStates(printerName, { which: "all" }),
+      cups.listPrinters({ onlyNames: [printerName] })
+    ]);
+    const job = states[jobId] || null;
+    const printer = printers[0] || null;
+    return {
+      jobId,
+      state: job?.state || "unknown",
+      reasons: job?.reasons || [],
+      message: job?.message || "",
+      printer: printer
+        ? {
+            state: printer.state,
+            blocked: printer.blocked,
+            accepting: printer.accepting,
+            message: printer.message,
+            model: printer.model,
+            genericDriver: printer.genericDriver
+          }
+        : null
+    };
+  });
+
+  ipcMain.handle("print:clear-finished", async () => {
+    printQueue.clearFinished();
+    return { cleared: true };
   });
 
   ipcMain.handle("player:set-preview-photos", async (_event, payload) => {
@@ -1943,16 +2463,20 @@ function registerIpc() {
     const previousUpdatedAt = Number(playerPreviewPayload?.updatedAt) || 0;
     playerPreviewPayload = {
       photos,
-      updatedAt: Math.max(Date.now(), previousUpdatedAt + 1)
+      updatedAt: Math.max(Date.now(), previousUpdatedAt + 1),
+      activeIndex: 0
     };
     persistPlayerPreviewPayload(playerPreviewPayload);
 
-    if (playerWindow && !playerWindow.isDestroyed()) {
-      playerWindow.webContents.send("player:preview-photos", playerPreviewPayload);
-      if (playerWindow.isMinimized()) {
-        playerWindow.restore();
+    // A las dos ventanas: el operador muestra el control "Foto 3 de 12".
+    broadcastToAllWindows("player:preview-photos", playerPreviewPayload);
+    if (playerWindow && !playerWindow.isDestroyed() && playerWindow.isMinimized()) {
+      // Sin quitarle el foco al operador: sigue manejando las fotos con su teclado.
+      const operatorHadFocus = Boolean(operatorWindow && !operatorWindow.isDestroyed() && operatorWindow.isFocused());
+      playerWindow.restore();
+      if (operatorHadFocus) {
+        operatorWindow.focus();
       }
-      playerWindow.focus();
     }
 
     return {
@@ -1964,6 +2488,47 @@ function registerIpc() {
 
   ipcMain.handle("player:get-preview-photos", async () => playerPreviewPayload);
 
+  // Cambiar la foto que muestra la pantalla del jugador, pedido desde cualquiera
+  // de las dos ventanas. updatedAt identifica la tanda de fotos: un pedido o un
+  // aviso de una tanda anterior se descarta.
+  ipcMain.handle("player:get-screensaver", async () => ({
+    enabled: getConfigurationValue(PLAYER_SCREENSAVER_CONFIG_KEY) === "1"
+  }));
+
+  ipcMain.handle("player:set-screensaver", async (_event, payload) => {
+    const enabled = payload?.enabled === true;
+    setConfigurationValue(PLAYER_SCREENSAVER_CONFIG_KEY, enabled ? "1" : "0");
+    broadcastToAllWindows("player:screensaver", { enabled });
+    return { enabled };
+  });
+
+  // Fotos del evento para el protector: todas las de la carpeta configurada. Las
+  // URLs las arma main (mismo esquema que el resto de las fotos de la carpeta).
+  ipcMain.handle("player:get-screensaver-photos", async () => {
+    const sourcePath = getSourcePathFromConfiguration({ required: false });
+    if (!sourcePath) {
+      return { photos: [] };
+    }
+    const photos = await getCachedSourcePhotos(sourcePath);
+    return { photos: photos.map((photo) => ({ url: photo.url })) };
+  });
+
+  ipcMain.handle("player:navigate", async (_event, payload) => {
+    const total = playerPreviewPayload.photos.length;
+    const requestedFor = Number(payload?.updatedAt);
+    if (Number.isFinite(requestedFor) && requestedFor !== playerPreviewPayload.updatedAt) {
+      return { index: playerPreviewPayload.activeIndex, total, updatedAt: playerPreviewPayload.updatedAt, stale: true };
+    }
+    const index = resolvePlayerNavigation(playerPreviewPayload.activeIndex, total, payload);
+    if (index !== playerPreviewPayload.activeIndex) {
+      playerPreviewPayload = { ...playerPreviewPayload, activeIndex: index };
+      persistPlayerPreviewPayload(playerPreviewPayload);
+    }
+    const state = { index, total, updatedAt: playerPreviewPayload.updatedAt };
+    broadcastToAllWindows("player:active-index", state);
+    return state;
+  });
+
   // Indicacion grande en la pantalla publica durante el escaneo en 3 angulos
   // ("Mira a la camara", "Gira a tu izquierda"...). null la borra. No enfoca la
   // ventana del jugador: el operador sigue usando el teclado.
@@ -1974,6 +2539,46 @@ function registerIpc() {
       playerWindow.webContents.send("player:scan-prompt", { text });
     }
     return { sent: true, text };
+  });
+
+  // Celular como camara. start devuelve las direcciones para armar el QR y deja
+  // pasar ofertas; stop las vuelve a rechazar (el celular reintenta solo).
+  ipcMain.handle("phone-camera:start", async () => phoneCamera.start());
+
+  ipcMain.handle("phone-camera:stop", async () => {
+    phoneCamera.stop();
+    return { stopped: true };
+  });
+
+  // Atajo al panel donde se habilita el permiso de "Red local" (solo macOS).
+  ipcMain.handle("phone-camera:open-network-settings", async () => {
+    if (process.platform !== "darwin") {
+      return { opened: false };
+    }
+    await shell.openExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork");
+    return { opened: true };
+  });
+
+  // Estado del operador para el celular que usa el respaldo por HTTPS: viaja en
+  // la respuesta a cada cuadro.
+  ipcMain.handle("phone-camera:relay-state", async (_event, payload) => {
+    phoneCamera.setRelayState(payload?.type === "state" ? payload : null);
+    return { stored: true };
+  });
+
+  ipcMain.handle("phone-camera:answer", async (_event, payload) => {
+    const pending = pendingPhoneOffers.get(payload?.id);
+    if (!pending) {
+      return { delivered: false };
+    }
+    pendingPhoneOffers.delete(payload.id);
+    clearTimeout(pending.timeoutId);
+    if (typeof payload.sdp === "string" && payload.sdp) {
+      pending.resolve(payload.sdp);
+    } else {
+      pending.reject(new Error(String(payload.error || "Operator window rejected the phone offer.")));
+    }
+    return { delivered: true };
   });
 
   ipcMain.handle("python:request", async (_event, payload) => {
@@ -2127,6 +2732,7 @@ app.whenReady().then(() => {
 
   try {
     app.setAppUserModelId("com.lifibav3.desktop");
+    keepSystemAwake();
     registerSourcePhotoProtocol();
     registerSourceThumbnailProtocol();
     configureSessionPermissions();
@@ -2134,6 +2740,8 @@ app.whenReady().then(() => {
     loadPlayerPreviewPayloadFromConfiguration();
     pythonBridge = createPythonBridge();
     pythonBridge.start();
+    printQueue = createAppPrintQueue();
+    phoneCamera = createAppPhoneCamera();
     registerIpc();
     createAppWindows();
     screen.on("display-added", relocateOffscreenWindows);
@@ -2152,6 +2760,10 @@ app.on("window-all-closed", () => {
 });
 
 app.on("before-quit", () => {
+  // Lo que ya esta en CUPS se sigue imprimiendo; lo que no salio de la cola se pierde.
+  releaseSystemAwake();
+  printQueue?.stop();
+  phoneCamera?.close();
   stopSourcepadWatcher();
   resetThumbnailPrewarmQueue();
   if (pythonBridge) {

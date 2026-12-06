@@ -3,10 +3,11 @@ import FallbackImage from "../../shared/FallbackImage";
 import { getDesktopApi } from "../../shared/desktopApi";
 import isEditableTarget from "../../shared/isEditableTarget";
 import { buildSourceThumbUrl } from "../../shared/sourceUrls";
+import Screensaver from "./Screensaver";
 
-const EMPTY_PAYLOAD = Object.freeze({ photos: [], updatedAt: null });
-const INITIAL_VISIBLE_COUNT = 24;
-const LOAD_MORE_STEP = 24;
+const EMPTY_PAYLOAD = Object.freeze({ photos: [], updatedAt: null, activeIndex: 0 });
+// Desplazamiento minimo (px) para que deslizar el dedo cambie de foto.
+const SWIPE_MIN_DISTANCE_PX = 50;
 const preloadedImageUrls = new Set();
 
 function resolveDisplayNumber(photo, fallbackIndex) {
@@ -16,22 +17,26 @@ function resolveDisplayNumber(photo, fallbackIndex) {
   return fallbackIndex + 1;
 }
 
-function normalizePhotoIndex(index, photosLength) {
-  if (photosLength <= 0) {
+function clampIndex(index, length) {
+  if (length <= 0 || !Number.isFinite(index)) {
     return 0;
   }
-  if (!Number.isFinite(index)) {
-    return 0;
-  }
-  return Math.min(Math.max(index, 0), photosLength - 1);
+  return Math.min(Math.max(Math.trunc(index), 0), length - 1);
 }
 
-function getAdjacentPhotoIndex(currentIndex, photosLength, direction) {
-  if (photosLength <= 1) {
-    return normalizePhotoIndex(currentIndex, photosLength);
+// Mismo calculo que electron/player-navigation.js: se aplica al instante en esta
+// pantalla y main lo confirma para la del operador.
+function resolveNavigation(current, length, request) {
+  if (length <= 0) {
+    return 0;
   }
-  const normalizedIndex = normalizePhotoIndex(currentIndex, photosLength);
-  return (normalizedIndex + direction + photosLength) % photosLength;
+  if (request.action === "next") {
+    return (clampIndex(current, length) + 1) % length;
+  }
+  if (request.action === "prev") {
+    return (clampIndex(current, length) - 1 + length) % length;
+  }
+  return clampIndex(request.index, length);
 }
 
 function preloadPhotoUrl(url) {
@@ -59,54 +64,36 @@ function toggleDocumentFullscreen() {
   document.documentElement.requestFullscreen?.().catch(() => undefined);
 }
 
-// Foto completa: solo para la foto destacada. La grilla usa miniaturas.
-const HeroPhoto = memo(function HeroPhoto({ photo, total }) {
-  if (!photo) {
-    return null;
-  }
+function ChevronIcon({ direction }) {
   return (
-    <article className="player-hero-card" aria-label="Foto destacada">
-      <FallbackImage
-        key={photo.url}
-        className="player-hero-media"
-        src={photo.url}
-        alt={`Foto ${photo.displayNumber} de ${total}`}
-        fallbackLabel="Sin imagen"
-        loading="eager"
-        fetchPriority="high"
-        decoding="sync"
-        width="1200"
-        height="900"
-      />
-      <span className="player-reference player-reference-hero">
-        Foto {photo.displayNumber} de {total}
-      </span>
-    </article>
+    <svg viewBox="0 0 24 24" width="40" height="40" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d={direction === "prev" ? "M15 5l-7 7 7 7" : "M9 5l7 7-7 7"} />
+    </svg>
   );
-});
+}
 
-const GalleryPhoto = memo(function GalleryPhoto({ photo, originalIndex, onSelect }) {
-  const handleSelect = useCallback(() => {
-    onSelect(originalIndex);
-  }, [onSelect, originalIndex]);
-
+const StripPhoto = memo(function StripPhoto({ photo, index, active, onSelect, registerRef }) {
+  const handleClick = useCallback(() => onSelect(index), [onSelect, index]);
+  const handleRef = useCallback((element) => registerRef(index, element), [registerRef, index]);
   return (
     <button
+      ref={handleRef}
       type="button"
-      className="player-photo-card"
-      onClick={handleSelect}
-      aria-label={`Ver foto ${photo.displayNumber} de ${photo.total}`}
+      className={`player-strip-photo${active ? " player-strip-photo-active" : ""}`}
+      onClick={handleClick}
+      aria-label={`Ver foto ${index + 1} de ${photo.total}`}
+      aria-current={active ? "true" : undefined}
     >
       <FallbackImage
-        className="player-photo-image"
+        className="player-strip-image"
         src={photo.thumbUrl || photo.url}
         fallbackSrc={photo.url}
-        alt={`Foto ${photo.displayNumber} de ${photo.total}`}
-        fallbackLabel="Sin imagen"
+        alt=""
+        fallbackLabel=""
         loading="lazy"
         decoding="async"
-        width="480"
-        height="600"
+        width="160"
+        height="120"
       />
     </button>
   );
@@ -114,14 +101,18 @@ const GalleryPhoto = memo(function GalleryPhoto({ photo, originalIndex, onSelect
 
 export default function App() {
   const desktopApi = useMemo(() => getDesktopApi(), []);
-  const photosLengthRef = useRef(0);
   const lastAppliedUpdatedAtRef = useRef(null);
   const hasAppliedPreviewRef = useRef(false);
+  const payloadRef = useRef(EMPTY_PAYLOAD);
+  const activeIndexRef = useRef(0);
+  const stripRefs = useRef(new Map());
+  const swipeRef = useRef(null);
   const [previewPayload, setPreviewPayload] = useState(EMPTY_PAYLOAD);
-  const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_COUNT);
   const [activePhotoIndex, setActivePhotoIndex] = useState(0);
   // Indicacion del escaneo en 3 angulos ("Mira a la camara"...); null = oculta.
   const [scanPrompt, setScanPrompt] = useState(null);
+  // Protector de pantalla: lo prende el operador; corre mientras no haya fotos elegidas.
+  const [screensaverEnabled, setScreensaverEnabled] = useState(false);
 
   useEffect(() => {
     if (!desktopApi?.on) {
@@ -130,6 +121,25 @@ export default function App() {
     return desktopApi.on("player:scan-prompt", (payload) => {
       setScanPrompt(typeof payload?.text === "string" && payload.text ? payload.text : null);
     });
+  }, [desktopApi]);
+
+  useEffect(() => {
+    let active = true;
+    desktopApi
+      .invoke("player:get-screensaver")
+      .then((state) => {
+        if (active) {
+          setScreensaverEnabled(state?.enabled === true);
+        }
+      })
+      .catch(() => {});
+    const unsubscribe = desktopApi.on("player:screensaver", (state) => {
+      setScreensaverEnabled(state?.enabled === true);
+    });
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
   }, [desktopApi]);
 
   useEffect(() => {
@@ -149,7 +159,12 @@ export default function App() {
         lastAppliedUpdatedAtRef.current = updatedAt;
       }
       hasAppliedPreviewRef.current = true;
+      payloadRef.current = nextPayload;
       setPreviewPayload(nextPayload);
+      const length = Array.isArray(nextPayload.photos) ? nextPayload.photos.length : 0;
+      const index = clampIndex(Number(nextPayload.activeIndex) || 0, length);
+      activeIndexRef.current = index;
+      setActivePhotoIndex(index);
     };
 
     const loadCurrentPreview = async () => {
@@ -166,16 +181,26 @@ export default function App() {
     };
 
     loadCurrentPreview();
-    const unsubscribe = desktopApi.on("player:preview-photos", (payload) => {
-      if (!active) {
+    const unsubscribePhotos = desktopApi.on("player:preview-photos", (payload) => {
+      if (active) {
+        applyPreviewPayload(payload);
+      }
+    });
+    // El operador cambio de foto desde su pantalla.
+    const unsubscribeIndex = desktopApi.on("player:active-index", (state) => {
+      if (!active || Number(state?.updatedAt) !== Number(payloadRef.current.updatedAt)) {
         return;
       }
-      applyPreviewPayload(payload);
+      const length = Array.isArray(payloadRef.current.photos) ? payloadRef.current.photos.length : 0;
+      const index = clampIndex(Number(state.index), length);
+      activeIndexRef.current = index;
+      setActivePhotoIndex(index);
     });
 
     return () => {
       active = false;
-      unsubscribe?.();
+      unsubscribePhotos?.();
+      unsubscribeIndex?.();
     };
   }, [desktopApi]);
 
@@ -193,87 +218,64 @@ export default function App() {
     }));
   }, [previewPayload]);
 
-  photosLengthRef.current = photos.length;
+  const total = photos.length;
+  const currentIndex = clampIndex(activePhotoIndex, total);
+  const heroPhoto = photos[currentIndex] || null;
 
-  useEffect(() => {
-    setVisibleCount((current) => (current === INITIAL_VISIBLE_COUNT ? current : INITIAL_VISIBLE_COUNT));
-    setActivePhotoIndex((current) => (current === 0 ? current : 0));
-  }, [photos]);
-
-  const normalizedActivePhotoIndex =
-    activePhotoIndex >= 0 && activePhotoIndex < photos.length ? activePhotoIndex : 0;
-  const heroPhoto = photos[normalizedActivePhotoIndex] || null;
-  const galleryPhotos = useMemo(
-    () =>
-      photos
-        .map((photo, index) => ({ photo, originalIndex: index }))
-        .filter((item) => item.originalIndex !== normalizedActivePhotoIndex),
-    [photos, normalizedActivePhotoIndex]
+  // Cambia la foto aca al instante y le avisa a main, que la sincroniza con el operador.
+  const navigate = useCallback(
+    (request) => {
+      const length = Array.isArray(payloadRef.current.photos) ? payloadRef.current.photos.length : 0;
+      if (length <= 1 && request.action !== "goto") {
+        return;
+      }
+      const index = resolveNavigation(activeIndexRef.current, length, request);
+      activeIndexRef.current = index;
+      setActivePhotoIndex(index);
+      desktopApi
+        .invoke("player:navigate", { action: "goto", index, updatedAt: payloadRef.current.updatedAt })
+        .catch(() => undefined);
+    },
+    [desktopApi]
   );
-  const visiblePhotos = useMemo(() => galleryPhotos.slice(0, visibleCount), [galleryPhotos, visibleCount]);
-  const hasMorePhotos = galleryPhotos.length > visiblePhotos.length;
 
+  const handleNext = useCallback(() => navigate({ action: "next" }), [navigate]);
+  const handlePrevious = useCallback(() => navigate({ action: "prev" }), [navigate]);
+  const handleSelect = useCallback((index) => navigate({ action: "goto", index }), [navigate]);
+  const registerStripRef = useCallback((index, element) => {
+    if (element) {
+      stripRefs.current.set(index, element);
+    } else {
+      stripRefs.current.delete(index);
+    }
+  }, []);
+
+  // Precarga de las vecinas: pasar de foto no espera a que baje la imagen.
   useEffect(() => {
-    if (photos.length <= 1) {
+    if (total <= 1) {
       return;
     }
-    preloadPhotoUrl(photos[getAdjacentPhotoIndex(normalizedActivePhotoIndex, photos.length, -1)]?.url);
-    preloadPhotoUrl(photos[getAdjacentPhotoIndex(normalizedActivePhotoIndex, photos.length, 1)]?.url);
-  }, [normalizedActivePhotoIndex, photos]);
+    preloadPhotoUrl(photos[(currentIndex - 1 + total) % total]?.url);
+    preloadPhotoUrl(photos[(currentIndex + 1) % total]?.url);
+  }, [currentIndex, photos, total]);
 
-  const handleShowMore = useCallback(() => {
-    setVisibleCount((current) => current + LOAD_MORE_STEP);
-  }, []);
-
-  const handleSelectPhoto = useCallback((index) => {
-    setActivePhotoIndex((current) => {
-      const nextIndex = normalizePhotoIndex(index, photosLengthRef.current);
-      return current === nextIndex ? current : nextIndex;
-    });
-  }, []);
-
-  const handleSelectNextPhoto = useCallback(() => {
-    setActivePhotoIndex((current) => {
-      const nextIndex = getAdjacentPhotoIndex(current, photosLengthRef.current, 1);
-      return current === nextIndex ? current : nextIndex;
-    });
-  }, []);
-
-  const handleSelectPreviousPhoto = useCallback(() => {
-    setActivePhotoIndex((current) => {
-      const nextIndex = getAdjacentPhotoIndex(current, photosLengthRef.current, -1);
-      return current === nextIndex ? current : nextIndex;
-    });
-  }, []);
+  // La miniatura de la foto actual queda siempre a la vista en la tira.
+  useEffect(() => {
+    stripRefs.current.get(currentIndex)?.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "center" });
+  }, [currentIndex, photos]);
 
   useEffect(() => {
     const handleKeyDown = (event) => {
       if (event.defaultPrevented || isEditableTarget(event.target)) {
         return;
       }
-
-      if (event.key === "ArrowRight") {
-        if (photosLengthRef.current <= 1) {
-          return;
-        }
+      if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
         event.preventDefault();
         if (!event.repeat) {
-          handleSelectNextPhoto();
+          navigate({ action: event.key === "ArrowRight" ? "next" : "prev" });
         }
         return;
       }
-
-      if (event.key === "ArrowLeft") {
-        if (photosLengthRef.current <= 1) {
-          return;
-        }
-        event.preventDefault();
-        if (!event.repeat) {
-          handleSelectPreviousPhoto();
-        }
-        return;
-      }
-
       if (event.key === "f" || event.key === "F") {
         event.preventDefault();
         if (!event.repeat) {
@@ -281,7 +283,6 @@ export default function App() {
         }
         return;
       }
-
       if (event.key === "Escape" && document.fullscreenElement) {
         event.preventDefault();
         exitDocumentFullscreen();
@@ -292,12 +293,42 @@ export default function App() {
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [handleSelectNextPhoto, handleSelectPreviousPhoto]);
+  }, [navigate]);
+
+  // Deslizar el dedo (o arrastrar con el mouse) sobre la foto: izquierda = siguiente.
+  const handlePointerDown = useCallback((event) => {
+    if (event.target.closest("button")) {
+      return;
+    }
+    swipeRef.current = { id: event.pointerId, x: event.clientX, y: event.clientY };
+  }, []);
+
+  const handlePointerUp = useCallback(
+    (event) => {
+      const start = swipeRef.current;
+      swipeRef.current = null;
+      if (!start || start.id !== event.pointerId) {
+        return;
+      }
+      const dx = event.clientX - start.x;
+      const dy = event.clientY - start.y;
+      if (Math.abs(dx) >= SWIPE_MIN_DISTANCE_PX && Math.abs(dx) > Math.abs(dy)) {
+        navigate({ action: dx < 0 ? "next" : "prev" });
+      }
+    },
+    [navigate]
+  );
+
+  const handlePointerCancel = useCallback(() => {
+    swipeRef.current = null;
+  }, []);
 
   return (
     <main className="player-shell">
-      <section className="player-stage">
-        {photos.length === 0 ? (
+      {total === 0 && screensaverEnabled ? (
+        <Screensaver desktopApi={desktopApi} />
+      ) : total === 0 ? (
+        <section className="player-stage">
           <section className="player-empty">
             <span className="player-empty-icon" aria-hidden="true">
               <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
@@ -308,37 +339,60 @@ export default function App() {
             <p className="player-empty-title">Tus fotos van a aparecer acá</p>
             <p className="player-empty-text">Cuando el operador elija tus fotos, se muestran en esta pantalla.</p>
           </section>
-        ) : (
-          <section className="player-gallery" aria-label="Tus fotos del evento">
-            <HeroPhoto photo={heroPhoto} total={photos.length} />
-
-            {galleryPhotos.length > 0 ? (
-              <section className="player-grid" aria-label="Galeria de fotos">
-                {visiblePhotos.map((item) => (
-                  <GalleryPhoto
-                    key={`${item.photo.photoPath || item.photo.url}-${item.photo.displayNumber || "x"}`}
-                    photo={item.photo}
-                    originalIndex={item.originalIndex}
-                    onSelect={handleSelectPhoto}
-                  />
-                ))}
-              </section>
+        </section>
+      ) : (
+        <section className="player-viewer" aria-label="Tus fotos del evento">
+          <div
+            className="player-hero"
+            onPointerDown={handlePointerDown}
+            onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerCancel}
+          >
+            {heroPhoto ? (
+              <FallbackImage
+                key={heroPhoto.url}
+                className="player-hero-media"
+                src={heroPhoto.url}
+                alt={`Foto ${currentIndex + 1} de ${total}`}
+                fallbackLabel="Sin imagen"
+                loading="eager"
+                fetchPriority="high"
+                decoding="sync"
+                draggable={false}
+              />
             ) : null}
-
-            {hasMorePhotos ? (
-              <div className="player-more-wrap">
-                <button type="button" className="player-more" onClick={handleShowMore}>
-                  Mostrar mas
+            {total > 1 ? (
+              <>
+                <button type="button" className="player-nav player-nav-prev" onClick={handlePrevious} aria-label="Foto anterior">
+                  <ChevronIcon direction="prev" />
                 </button>
-              </div>
+                <button type="button" className="player-nav player-nav-next" onClick={handleNext} aria-label="Foto siguiente">
+                  <ChevronIcon direction="next" />
+                </button>
+              </>
             ) : null}
+            <span className="player-counter" aria-live="polite">
+              {currentIndex + 1} de {total}
+            </span>
+            {heroPhoto ? <span className="player-reference">Foto #{heroPhoto.displayNumber}</span> : null}
+          </div>
 
-            <p className="player-keys" aria-hidden="true">
-              <kbd>←</kbd> <kbd>→</kbd> cambiar foto · <kbd>F</kbd> pantalla completa
-            </p>
-          </section>
-        )}
-      </section>
+          {total > 1 ? (
+            <nav className="player-strip" aria-label="Todas tus fotos">
+              {photos.map((photo, index) => (
+                <StripPhoto
+                  key={`${photo.photoPath || photo.url}-${index}`}
+                  photo={photo}
+                  index={index}
+                  active={index === currentIndex}
+                  onSelect={handleSelect}
+                  registerRef={registerStripRef}
+                />
+              ))}
+            </nav>
+          ) : null}
+        </section>
+      )}
       {scanPrompt ? (
         <div className="player-scan-prompt" role="status" aria-live="assertive">
           <p>{scanPrompt}</p>

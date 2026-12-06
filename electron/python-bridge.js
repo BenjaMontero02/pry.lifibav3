@@ -2,6 +2,7 @@ const { spawn } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 const { app } = require("electron");
+const { createAwakeClock } = require("./awake-clock");
 
 const MAX_STDERR_CHARS = 4000;
 const MAX_LOGGED_LINE_CHARS = 300;
@@ -61,6 +62,7 @@ function createPythonBridge() {
   let pythonProcess = null;
   let nextRequestId = 1;
   const pending = new Map();
+  const awakeClock = createAwakeClock();
   const progressListeners = new Set();
   let stdoutBuffer = "";
   let stderrBuffer = "";
@@ -147,10 +149,22 @@ function createPythonBridge() {
     killProcessTree(child);
   };
 
-  const armPendingTimer = (requestId, pendingRequest) => {
+  // El plazo se mide en tiempo despierto: si la computadora se suspendio, al
+  // despertar el setTimeout ya vencio pero Python no tuvo ese tiempo para trabajar.
+  const armPendingTimer = (requestId, pendingRequest, { awakeElapsedMs = 0 } = {}) => {
     clearPendingTimer(pendingRequest);
     const timeoutMs = pendingRequest.started ? pendingRequest.timeoutMs : QUEUED_REQUEST_TIMEOUT_MS;
+    const armedAwakeAt = awakeClock.read() - awakeElapsedMs;
     pendingRequest.timer = setTimeout(() => {
+      const awakeMs = awakeClock.read() - armedAwakeAt;
+      if (awakeMs < timeoutMs - awakeClock.toleranceMs) {
+        console.warn(
+          `[python-bridge] El plazo de ${pendingRequest.action} (requestId ${requestId}) vencio con la ` +
+            `computadora suspendida: solo ${Math.round(awakeMs / 1000)} s despierta. Se sigue esperando.`
+        );
+        armPendingTimer(requestId, pendingRequest, { awakeElapsedMs: awakeMs });
+        return;
+      }
       pending.delete(requestId);
       pendingRequest.reject(
         new Error(
@@ -168,7 +182,7 @@ function createPythonBridge() {
           `el pedido ${pendingRequest.action} (requestId ${requestId}) no respondio a tiempo`
         );
       }
-    }, timeoutMs);
+    }, Math.max(1_000, timeoutMs - awakeElapsedMs));
   };
 
   const rejectAllPending = (error) => {
